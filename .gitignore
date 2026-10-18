@@ -30,3 +30,4 @@ Desktop.ini
 
 # 5. Local local-first testing storage state files
 db/mock_db.json
+*.pem
