@@ -30,4 +30,12 @@ Desktop.ini
 
 # 5. Local local-first testing storage state files
 db/mock_db.json
+
+# 6. Cloudflare Wrangler local state / secrets (never commit)
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# WhatsApp Flows encryption keys — never commit
 *.pem
+flows_private*

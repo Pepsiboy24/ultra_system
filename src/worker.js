@@ -40,6 +40,7 @@ const { default: reminderService } = await import('./services/reminderService.js
 const { default: supplierResponseTimeout } = await import('./services/supplierResponseTimeout.js');
 const { default: dailySummaryService } = await import('./services/dailySummaryService.js');
 const { default: menuResetService } = await import('./services/menuResetService.js');
+const { default: flowsEndpoint } = await import('./services/flowsEndpoint.js');
 
 const PORT = Number(process.env.PORT) || 3000;
 app.listen(PORT);
@@ -117,6 +118,19 @@ async function verifyMetaSignature(request) {
 export default {
   async fetch(request) {
     const { pathname } = new URL(request.url);
+    // WhatsApp Flows data endpoint (owner dashboard). Handled here, before
+    // Express, because it needs the exact raw body and returns encrypted text/plain.
+    if (pathname.replace(/\/+$/, '') === '/api/flows/endpoint') {
+      if (request.method === 'GET') return new Response('Flows endpoint is up.', { status: 200 });
+      if (request.method === 'POST') {
+        const result = await flowsEndpoint.handleFlowRequest({
+          rawBody: await request.text(),
+          signatureHeader: request.headers.get('x-hub-signature-256')
+        });
+        return new Response(result.body, { status: result.status, headers: { 'Content-Type': result.contentType } });
+      }
+      return new Response('Method not allowed', { status: 405 });
+    }
     if (request.method === 'POST' && pathname.replace(/\/+$/, '') === '/api/webhook') {
       if (!(await verifyMetaSignature(request))) {
         console.error('🚫 Rejected WhatsApp webhook POST: missing/invalid X-Hub-Signature-256.');

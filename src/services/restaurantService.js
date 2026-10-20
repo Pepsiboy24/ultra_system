@@ -39,6 +39,8 @@
 const { formatNaira } = require('../utils/money');
 const { buildWelcome } = require('../utils/greeting');
 const { parseOrderEdit } = require('../utils/orderEdits');
+const dashboardService = require('./dashboardService');
+const flowsEndpoint = require('./flowsEndpoint');
 const db = require('../config/db');
 const aiService = require('./aiService');
 const whatsappService = require('./whatsappService');
@@ -337,6 +339,69 @@ async function sendNotAccepting(from) {
 // Merchant commands (operations_contact_phone only)
 // ---------------------------------------------------------------------------
 
+const OWNER_HELP_TEXT = `Ops commands: READY <order-id> · OUT <item> · IN <item> · PRICE <item> <amount> · INFO <text> · ORDERS · DASHBOARD · CLOSED · OPEN`;
+
+/** List-menu row ids -> the equivalent typed command. */
+const OWNER_MENU_COMMANDS = {
+  owner_dashboard: 'DASHBOARD',
+  owner_orders: 'ORDERS',
+  owner_open: 'OPEN',
+  owner_closed: 'CLOSED',
+  owner_help: 'HELP'
+};
+
+function ownerReplyToCommand(buttonReply) {
+  return buttonReply && OWNER_MENU_COMMANDS[buttonReply.id] ? OWNER_MENU_COMMANDS[buttonReply.id] : null;
+}
+
+function dashboardConfigured() {
+  return !!(process.env.FLOWS_DASHBOARD_FLOW_ID && process.env.FLOWS_TOKEN_SECRET && process.env.FLOWS_PRIVATE_KEY);
+}
+
+/** Tap menu for the restaurant owner (WhatsApp list message). Falls back to text help. */
+async function sendOwnerMenu(from, client) {
+  const rows = [];
+  if (dashboardConfigured()) rows.push({ id: 'owner_dashboard', title: 'Open dashboard', description: 'Orders, menu and settings' });
+  rows.push(
+    { id: 'owner_orders', title: "Today's orders", description: "See what's still open" },
+    client.accepting_orders === false
+      ? { id: 'owner_open', title: 'Open restaurant', description: 'Start taking orders again' }
+      : { id: 'owner_closed', title: 'Close restaurant', description: 'Pause new orders' },
+    { id: 'owner_help', title: 'Text commands', description: 'READY, OUT, IN, PRICE, INFO' }
+  );
+  const result = await whatsappService.sendInteractiveList(
+    from, `👋 ${client.business_name || 'Your restaurant'} — what would you like to do?`, 'Choose', rows, 'Restaurant menu'
+  );
+  if (!result || result.success === false) await whatsappService.sendTextMessage(from, OWNER_HELP_TEXT);
+}
+
+/** Send the owner their dashboard Flow (opens live data via the Flow endpoint). */
+async function openOwnerDashboard(from, client) {
+  if (!dashboardConfigured()) {
+    const reply = `The dashboard isn't set up yet. You can still use text commands — type HELP.`;
+    await whatsappService.sendTextMessage(from, reply);
+    return { handled: true, action: 'dashboard_unavailable', order: null, reply };
+  }
+  let token;
+  try { token = await flowsEndpoint.signFlowToken({ clientId: client.id, phone: from }); }
+  catch (e) { console.error(`❌ dashboard token failed: ${e.message}`); }
+  const draft = process.env.FLOWS_MODE !== 'published';
+  const result = token ? await whatsappService.sendFlowMessage({
+    to: from,
+    flowId: process.env.FLOWS_DASHBOARD_FLOW_ID,
+    flowToken: token,
+    cta: 'Open dashboard',
+    body: `📊 ${client.business_name || 'Your restaurant'} dashboard — tap to see today's orders.`,
+    draft
+  }) : { success: false };
+  if (!result.success) {
+    const reply = `Sorry, I couldn't open the dashboard just now. Please try again, or type ORDERS for today's orders.`;
+    await whatsappService.sendTextMessage(from, reply);
+    return { handled: true, action: 'dashboard_failed', order: null, reply };
+  }
+  return { handled: true, action: 'dashboard', order: null, reply: null };
+}
+
 /**
  * Handle OUT/IN/CLOSED/OPEN/READY merchant commands. Only fires when the
  * sender is the client's operations_contact_phone. Any other text from an ops
@@ -453,6 +518,26 @@ async function processMerchantCommand({ from, client, text }) {
       : `✅ Restaurant is now CLOSED — new orders will be politely declined.`;
     await whatsappService.sendTextMessage(from, reply);
     return { handled: true, action: accepting ? 'open' : 'closed', order: null, reply };
+  }
+
+  // DASHBOARD — open the Flow dashboard.
+  if (/^DASHBOARD$/i.test(trimmed)) return openOwnerDashboard(from, client);
+
+  // ORDERS — today's orders, as text.
+  if (/^ORDERS$/i.test(trimmed)) {
+    const reply = await dashboardService.buildOrdersText(clientId);
+    await whatsappService.sendTextMessage(from, reply);
+    return { handled: true, action: 'orders', order: null, reply };
+  }
+
+  // HELP — the command list. MENU / HI / HELLO / HEY — the tap menu.
+  if (/^HELP$/i.test(trimmed)) {
+    await whatsappService.sendTextMessage(from, OWNER_HELP_TEXT);
+    return { handled: true, action: 'help', order: null, reply: OWNER_HELP_TEXT };
+  }
+  if (/^(MENU|HI|HELLO|HEY|\?)$/i.test(trimmed)) {
+    await sendOwnerMenu(from, client);
+    return { handled: true, action: 'menu', order: null, reply: null };
   }
 
   return { handled: false };
@@ -953,7 +1038,8 @@ async function handleRestaurantMessage({ from, client, conversation, messageType
   // --- Merchant commands (ops contact only) — always allowed, even when the
   //     restaurant is closed (OPEN must work to reopen it).
   if (isRestaurantOpsSender(from, client)) {
-    const cmdResult = await processMerchantCommand({ from, client, text: trimmedText });
+    const opsText = ownerReplyToCommand(buttonReply) || trimmedText;
+    const cmdResult = await processMerchantCommand({ from, client, text: opsText });
     if (cmdResult.handled) {
       return { handled: true, status: `merchant_${cmdResult.action}`, reply: cmdResult.reply, detail: 'merchant_command' };
     }
@@ -965,10 +1051,9 @@ async function handleRestaurantMessage({ from, client, conversation, messageType
       console.log(`🤫 rest: ignoring long non-command text from ops contact ${from} (likely an auto-reply).`);
       return { handled: true, status: 'merchant_ignored_autoreply', detail: 'merchant_command' };
     }
-    // Ops contact text that isn't a command is not a customer order: show help.
-    const help = `Ops commands: READY <order-id> · OUT <item> · IN <item> · PRICE <item> <amount> · INFO <text> · CLOSED · OPEN`;
-    await whatsappService.sendTextMessage(from, help);
-    return { handled: true, status: 'merchant_help', reply: help, detail: 'merchant_command' };
+    // Ops contact text that isn't a command is not a customer order: show the tap menu.
+    await sendOwnerMenu(from, client);
+    return { handled: true, status: 'merchant_menu', detail: 'merchant_command' };
   }
 
   // --- "Cancel my order" after confirmation (conversation is idle by then).

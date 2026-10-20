@@ -501,6 +501,109 @@ async function sendInteractiveButtons(to, body, buttons, footer) {
 }
 
 /**
+ * Send an interactive LIST message (up to 10 rows) — used for the owner menu.
+ * rows: [{ id, title (<=24 chars), description (<=72 chars) }]. Never throws.
+ */
+async function sendInteractiveList(to, body, buttonLabel, rows, sectionTitle = 'Options') {
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  if (!phoneNumberId || !accessToken) {
+    console.error('❌ WhatsApp List Error: Missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN');
+    return { success: false, error: 'missing_credentials' };
+  }
+  const payload = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to,
+    type: 'interactive',
+    interactive: {
+      type: 'list',
+      body: { text: body },
+      action: {
+        button: String(buttonLabel).slice(0, 20),
+        sections: [{
+          title: String(sectionTitle).slice(0, 24),
+          rows: rows.slice(0, 10).map(r => ({
+            id: r.id,
+            title: String(r.title).slice(0, 24),
+            ...(r.description ? { description: String(r.description).slice(0, 72) } : {})
+          }))
+        }]
+      }
+    }
+  };
+  try {
+    const response = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      console.error('❌ WhatsApp List Send Failed:', JSON.stringify(data, null, 2));
+      return { success: false, error: data };
+    }
+    console.log(`📤 WhatsApp list sent to ${to}`);
+    return { success: true, data };
+  } catch (err) {
+    console.error('❌ WhatsApp List Send Exception:', err.message);
+    return { success: false, error: err.message };
+  }
+}
+
+/**
+ * Send a WhatsApp Flow as an interactive message. flow_action "data_exchange"
+ * makes WhatsApp call our endpoint (INIT) when the Flow opens, so the first
+ * screen shows live data. `draft` sends the unpublished version for testing
+ * (the recipient sees a draft banner). Never throws.
+ */
+async function sendFlowMessage({ to, flowId, flowToken, cta, body, footer = null, draft = false }) {
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  if (!phoneNumberId || !accessToken) {
+    console.error('❌ WhatsApp Flow Error: Missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN');
+    return { success: false, error: 'missing_credentials' };
+  }
+  const parameters = {
+    flow_message_version: '3',
+    flow_token: flowToken,
+    flow_id: String(flowId),
+    flow_cta: String(cta).slice(0, 20),
+    flow_action: 'data_exchange'
+  };
+  if (draft) parameters.mode = 'draft';
+  const payload = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to,
+    type: 'interactive',
+    interactive: {
+      type: 'flow',
+      body: { text: body },
+      ...(footer ? { footer: { text: footer } } : {}),
+      action: { name: 'flow', parameters }
+    }
+  };
+  try {
+    const response = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      console.error('❌ WhatsApp Flow Send Failed:', JSON.stringify(data, null, 2));
+      return { success: false, error: data };
+    }
+    console.log(`📤 WhatsApp Flow ${flowId} sent to ${to} (${draft ? 'draft' : 'published'})`);
+    return { success: true, data };
+  } catch (err) {
+    console.error('❌ WhatsApp Flow Send Exception:', err.message);
+    return { success: false, error: err.message };
+  }
+}
+
+/**
  * Send the Confirm/Cancel button prompt for a held restaurant order.
  * @param {string} to
  * @param {string} body - Order summary (buildRestaurantConfirmBody)
@@ -833,6 +936,8 @@ module.exports = {
   sendTextMessage,
   sendTemplateMessage,
   sendInteractiveButtons,
+  sendInteractiveList,
+  sendFlowMessage,
   sendConfirmCancelPrompt,
   sendFulfillmentPrompt,
   sendLocationRequest,

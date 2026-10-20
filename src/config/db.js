@@ -624,6 +624,34 @@ async updateOrderInvoiceUrl(orderId, invoiceUrl, clientId = null) {
   },
 
   /**
+   * All of a tenant's orders created at/after `sinceIso`, newest first.
+   * Powers the owner dashboard (Flow) and the ORDERS command.
+   */
+  async getOrdersSince(clientId, sinceIso, limit = 200) {
+    if (!clientId || !sinceIso) return [];
+    if (!isMock) {
+      const { data, error } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('client_id', clientId)
+        .gte('created_at', sinceIso)
+        .order('created_at', { ascending: false })
+        .limit(limit);
+      if (error) {
+        console.error('Error fetching orders since from Supabase:', error);
+        return [];
+      }
+      return data || [];
+    } else {
+      const data = readMockDb();
+      return (data.orders || [])
+        .filter(o => o.client_id === clientId && new Date(o.created_at) >= new Date(sinceIso))
+        .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+        .slice(0, limit);
+    }
+  },
+
+  /**
    * Find the oldest order currently awaiting confirmation from a specific
    * supplier ('pending_supplier_confirmation'). This is the disambiguation
    * anchor for supplier replies: it only matches when the given phone is a

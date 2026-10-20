@@ -1,0 +1,76 @@
+/**
+ * Owner-dashboard data: today's orders grouped by status. Shared by the
+ * WhatsApp Flow dashboard and the text ORDERS command so both always agree.
+ * "Today" = since midnight Nigerian time (WAT, UTC+1, no daylight saving).
+ */
+const db = require('../config/db');
+const { formatNaira } = require('../utils/money');
+
+const WAT_OFFSET_MS = 60 * 60 * 1000;
+
+const STATUS_GROUP = {
+  approved: 'new',
+  in_progress: 'preparing',
+  ready_for_customer: 'ready',
+  cancelled: 'cancelled',
+  rejected: 'cancelled'
+};
+const STATUS_LABEL = { new: 'New', preparing: 'Preparing', ready: 'Ready', cancelled: 'Cancelled' };
+
+function startOfTodayWatIso(now = new Date()) {
+  const wat = new Date(now.getTime() + WAT_OFFSET_MS);
+  wat.setUTCHours(0, 0, 0, 0);
+  return new Date(wat.getTime() - WAT_OFFSET_MS).toISOString();
+}
+
+function formatWatTime(now = new Date()) {
+  const wat = new Date(now.getTime() + WAT_OFFSET_MS);
+  return `${String(wat.getUTCHours()).padStart(2, '0')}:${String(wat.getUTCMinutes()).padStart(2, '0')}`;
+}
+
+/** @returns {Promise<{counts:Object, total:number, orders:Object[]}>} */
+async function getTodaySummary(clientId, now = new Date()) {
+  const rows = await db.getOrdersSince(clientId, startOfTodayWatIso(now));
+  const counts = { new: 0, preparing: 0, ready: 0, cancelled: 0 };
+  const orders = rows.map(o => ({ ...o, group: STATUS_GROUP[o.status] || 'other' }));
+  for (const o of orders) if (counts[o.group] !== undefined) counts[o.group] += 1;
+  return { counts, total: orders.length, orders };
+}
+
+function summaryLine(counts) {
+  return `New ${counts.new} · Preparing ${counts.preparing} · Ready ${counts.ready}`;
+}
+
+/** Orders the kitchen still has to act on: new, preparing, ready (oldest first). */
+function activeOrders(orders) {
+  return orders.filter(o => ['new', 'preparing', 'ready'].includes(o.group))
+    .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+}
+
+function shortId(order) {
+  return String(order.id).slice(0, 8).toUpperCase();
+}
+
+/** One-line description of an order, for text lists. */
+function describeOrder(o) {
+  const type = o.order_type === 'delivery' ? 'Delivery' : 'Pickup';
+  const who = o.customer_name ? ` · ${o.customer_name}` : '';
+  return `#${shortId(o)} · ${type}${who} · ${formatNaira(o.total_amount)} · ${STATUS_LABEL[o.group] || o.status}`;
+}
+
+/** Text for the ORDERS command. */
+async function buildOrdersText(clientId, now = new Date()) {
+  const { counts, total, orders } = await getTodaySummary(clientId, now);
+  const active = activeOrders(orders);
+  if (total === 0) return `📋 No orders yet today.`;
+  const head = `📋 Today: ${total} order${total === 1 ? '' : 's'} (${summaryLine(counts)})`;
+  if (active.length === 0) return `${head}\n\nNothing waiting right now. ✅`;
+  const lines = active.slice(0, 15).map(describeOrder).join('\n');
+  const more = active.length > 15 ? `\n…and ${active.length - 15} more` : '';
+  return `${head}\n\nStill open:\n${lines}${more}\n\nMark one ready: READY <order-id>`;
+}
+
+module.exports = {
+  startOfTodayWatIso, formatWatTime, getTodaySummary, summaryLine, activeOrders,
+  describeOrder, buildOrdersText, shortId, STATUS_LABEL
+};

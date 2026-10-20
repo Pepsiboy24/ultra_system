@@ -109,9 +109,17 @@ router.post('/', async (req, res) => {
     // Button replies (Confirm/Cancel/Delivery/Pickup) and shared location pins
     // arrive as their own message types — extracted so the restaurant flow can
     // honor them without disturbing the text-only B2B path below.
+    // List-menu taps (owner menu) are treated like button taps: { id, title }.
     const buttonReply = message.interactive && message.interactive.type === 'button_reply'
       ? message.interactive.button_reply
-      : null;
+      : (message.interactive && message.interactive.type === 'list_reply' ? message.interactive.list_reply : null);
+
+    // A submitted/closed Flow sends a flow-response message. The dashboard does
+    // its work through the Flow endpoint, so there is nothing to answer here.
+    if (message.interactive && message.interactive.type === 'nfm_reply') {
+      console.log(`🧩 Flow response message from ${from} — acknowledged, no reply needed.`);
+      return res.status(200).json({ success: true, status: 'flow_response_ignored' });
+    }
     const location = message.location || null;
     // WhatsApp sends the sender's profile name with every message (free). Used
     // to suggest a name for restaurant orders; never trusted as identity.

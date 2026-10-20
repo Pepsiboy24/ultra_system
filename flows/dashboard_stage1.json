@@ -1,0 +1,35 @@
+{
+  "version": "7.3",
+  "data_api_version": "3.0",
+  "routing_model": {},
+  "screens": [
+    {
+      "id": "HOME",
+      "title": "Dashboard",
+      "terminal": true,
+      "success": true,
+      "data": {
+        "business_name": { "type": "string", "__example__": "Amaka's Kitchen" },
+        "total_text":    { "type": "string", "__example__": "5 orders today" },
+        "status_text":   { "type": "string", "__example__": "New 2 · Preparing 1 · Ready 2" },
+        "open_text":     { "type": "string", "__example__": "🟢 Open — taking orders" },
+        "updated_text":  { "type": "string", "__example__": "Updated 14:32" }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          { "type": "TextHeading",    "text": "${data.business_name}" },
+          { "type": "TextSubheading", "text": "${data.total_text}" },
+          { "type": "TextBody",       "text": "${data.status_text}" },
+          { "type": "TextBody",       "text": "${data.open_text}" },
+          { "type": "TextCaption",    "text": "${data.updated_text}. To refresh, tap the dashboard button in the chat again." },
+          {
+            "type": "Footer",
+            "label": "Close",
+            "on-click-action": { "name": "complete", "payload": {} }
+          }
+        ]
+      }
+    }
+  ]
+}
