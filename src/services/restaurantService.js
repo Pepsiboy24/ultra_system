@@ -385,10 +385,10 @@ async function sendOwnerMenu(from, client) {
   } catch (e) { /* menu still works without the numbers */ }
   const closed = client.accepting_orders === false;
   const body = `🍽 *${client.business_name || 'Your restaurant'}*\n${closed ? '🔴 Closed — not taking orders' : '🟢 Open — taking orders'}${status}`;
-  const result = await whatsappService.sendInteractiveButtons(from, body, [
+  const result = await whatsappService.sendInteractiveButtons(from, `${body}\n\n_Type *help* for text commands._`, [
     { id: 'owner_orders', title: "Today's orders" },
-    closed ? { id: 'owner_open', title: 'Open restaurant' } : { id: 'owner_closed', title: 'Close restaurant' },
-    { id: 'owner_more', title: 'More options' }
+    { id: 'owner_ready_pick', title: 'Mark order ready' },
+    closed ? { id: 'owner_open', title: 'Open restaurant' } : { id: 'owner_closed', title: 'Close restaurant' }
   ]);
   if (!result || result.success === false) await whatsappService.sendTextMessage(from, OWNER_HELP_TEXT);
 }
@@ -405,7 +405,15 @@ async function sendOwnerMoreMenu(from, client) {
   if (!result || result.success === false) await whatsappService.sendTextMessage(from, OWNER_HELP_TEXT);
 }
 
-/** Open orders as a tap list; tapping a row marks that order ready. */
+const READY_BUTTON_ORDERS_MAX = 5;   // up to this many open orders get their own one-tap button
+const READY_LIST_ROWS_MAX = 10;      // WhatsApp lists hold at most 10 rows
+
+/**
+ * Open orders the owner can mark ready, oldest first.
+ *   1-5 open orders: one message per order (items shown) with a one-tap "Mark ready" button.
+ *   more than 5:     one list (WhatsApp's limit is 10 rows) — the oldest 10; tap again for the rest.
+ * WhatsApp has no check boxes outside Flows, so this is the closest one-tap option.
+ */
 async function sendReadyPicker(from, client) {
   const { orders } = await dashboardService.getTodaySummary(client.id);
   const open = dashboardService.activeOrders(orders).filter(o => o.group !== 'ready');
@@ -413,8 +421,22 @@ async function sendReadyPicker(from, client) {
     await whatsappService.sendTextMessage(from, `✅ Nothing waiting — no open orders to mark ready.`);
     return;
   }
+
+  if (open.length <= READY_BUTTON_ORDERS_MAX) {
+    await whatsappService.sendTextMessage(from, `👇 Tap *Mark ready* on an order when it's done:`);
+    for (const o of open) {
+      const items = (await db.getOrderItems(o.id, client.id)).map(i => `${i.quantity}x ${i.product_name}`).join(', ');
+      const id = dashboardService.shortId(o);
+      const body = `${o.group === 'preparing' ? '🍳' : '🆕'} *#${id}* · ${o.order_type === 'delivery' ? 'Delivery' : 'Pickup'}\n` +
+        `${o.customer_name ? o.customer_name + ' — ' : ''}${items || 'items not available'}\n` +
+        `${formatNaira(o.total_amount)}`;
+      await whatsappService.sendInteractiveButtons(from, body, [{ id: `ready:${id}`, title: '✅ Mark ready' }]);
+    }
+    return;
+  }
+
   const rows = [];
-  for (const o of open.slice(0, 10)) {
+  for (const o of open.slice(0, READY_LIST_ROWS_MAX)) {
     const items = await db.getOrderItems(o.id, client.id);
     const count = items.reduce((n, i) => n + Number(i.quantity || 0), 0);
     rows.push({
@@ -423,7 +445,10 @@ async function sendReadyPicker(from, client) {
       description: `${o.customer_name ? o.customer_name + ' · ' : ''}${o.order_type === 'delivery' ? 'Delivery' : 'Pickup'} · ${count} item${count === 1 ? '' : 's'} · ${formatNaira(o.total_amount)}`
     });
   }
-  const result = await whatsappService.sendInteractiveList(from, `Tap an order to mark it *ready* and notify the customer.`, 'Open orders', rows, 'Open orders');
+  const more = open.length > READY_LIST_ROWS_MAX ? ` Showing the oldest ${READY_LIST_ROWS_MAX} of ${open.length} — tap again for the rest.` : '';
+  const result = await whatsappService.sendInteractiveList(
+    from, `Tap an order to mark it *ready* and notify the customer.${more}`, 'Open orders', rows, 'Open orders'
+  );
   if (!result || result.success === false) await whatsappService.sendTextMessage(from, await dashboardService.buildOrdersText(client.id));
 }
 
