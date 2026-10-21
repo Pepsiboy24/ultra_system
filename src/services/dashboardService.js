@@ -51,23 +51,45 @@ function shortId(order) {
   return String(order.id).slice(0, 8).toUpperCase();
 }
 
-/** One-line description of an order, for text lists. */
+const GROUP_EMOJI = { new: '🆕', preparing: '🍳', ready: '✅', cancelled: '❌' };
+
+/** One-line description of an order (used where items aren't available). */
 function describeOrder(o) {
   const type = o.order_type === 'delivery' ? 'Delivery' : 'Pickup';
   const who = o.customer_name ? ` · ${o.customer_name}` : '';
   return `#${shortId(o)} · ${type}${who} · ${formatNaira(o.total_amount)} · ${STATUS_LABEL[o.group] || o.status}`;
 }
 
-/** Text for the ORDERS command. */
+/** "2x Jollof Rice, 1x Chapman" for one order (best effort). */
+async function itemsLine(order, clientId) {
+  try {
+    const items = await db.getOrderItems(order.id, clientId);
+    return items.map(i => `${i.quantity}x ${i.product_name}`).join(', ');
+  } catch (e) { return ''; }
+}
+
+/** Text for the ORDERS command — grouped, with items, easy to scan in WhatsApp. */
 async function buildOrdersText(clientId, now = new Date()) {
   const { counts, total, orders } = await getTodaySummary(clientId, now);
+  if (total === 0) return `📋 *No orders yet today.*`;
+  const head = `📋 *Today — ${total} order${total === 1 ? '' : 's'}*\n` +
+    `🆕 New ${counts.new} · 🍳 Preparing ${counts.preparing} · ✅ Ready ${counts.ready}`;
   const active = activeOrders(orders);
-  if (total === 0) return `📋 No orders yet today.`;
-  const head = `📋 Today: ${total} order${total === 1 ? '' : 's'} (${summaryLine(counts)})`;
   if (active.length === 0) return `${head}\n\nNothing waiting right now. ✅`;
-  const lines = active.slice(0, 15).map(describeOrder).join('\n');
-  const more = active.length > 15 ? `\n…and ${active.length - 15} more` : '';
-  return `${head}\n\nStill open:\n${lines}${more}\n\nMark one ready: READY <order-id>`;
+
+  const blocks = [];
+  for (const o of active.slice(0, 12)) {
+    const type = o.order_type === 'delivery' ? 'Delivery' : 'Pickup';
+    const who = o.customer_name ? `${o.customer_name} — ` : '';
+    const items = await itemsLine(o, clientId);
+    blocks.push(
+      `${GROUP_EMOJI[o.group] || '•'} *#${shortId(o)}* · ${type}\n` +
+      `${who}${items || 'items not available'}\n` +
+      `${formatNaira(o.total_amount)} · ${formatWatTime(new Date(o.created_at))}`
+    );
+  }
+  const more = active.length > 12 ? `\n\n…and ${active.length - 12} more` : '';
+  return `${head}\n\n${blocks.join('\n\n')}${more}\n\nTo mark one ready, tap *More options → Mark an order ready*.`;
 }
 
 module.exports = {

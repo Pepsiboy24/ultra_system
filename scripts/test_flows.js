@@ -121,7 +121,7 @@ async function call(payload, opts) {
 
   // 8. ORDERS text
   const text = await dashboardService.buildOrdersText(clientId, now);
-  ok(/Today: 5 orders/.test(text) && /#AAAAAAAA/.test(text) && !/#EEEEEEEE/.test(text), 'ORDERS text lists open orders only', text);
+  ok(/Today — 5 orders/.test(text) && /#AAAAAAAA/.test(text) && !/#EEEEEEEE/.test(text), 'ORDERS text lists open orders only', text);
 
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);

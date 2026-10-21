@@ -339,40 +339,92 @@ async function sendNotAccepting(from) {
 // Merchant commands (operations_contact_phone only)
 // ---------------------------------------------------------------------------
 
-const OWNER_HELP_TEXT = `Ops commands: READY <order-id> · OUT <item> · IN <item> · PRICE <item> <amount> · INFO <text> · ORDERS · DASHBOARD · CLOSED · OPEN`;
+const OWNER_HELP_TEXT =
+  `🛠 *Text commands*\n\n` +
+  `• *READY* <order-id> — mark an order ready\n` +
+  `• *OUT* <item> — take an item off the menu\n` +
+  `• *IN* <item> — put it back\n` +
+  `• *PRICE* <item> <amount> — change a price\n` +
+  `• *INFO* <text> — set what the bot tells customers\n` +
+  `• *ORDERS* — today's orders\n` +
+  `• *CLOSED* / *OPEN* — pause or resume orders\n` +
+  `• *DASHBOARD* — open your dashboard\n\n` +
+  `Tip: type *hi* any time for the tap menu.`;
 
-/** List-menu row ids -> the equivalent typed command. */
+/** Button / list-row ids from the owner menus -> the equivalent typed command. */
 const OWNER_MENU_COMMANDS = {
   owner_dashboard: 'DASHBOARD',
   owner_orders: 'ORDERS',
   owner_open: 'OPEN',
   owner_closed: 'CLOSED',
-  owner_help: 'HELP'
+  owner_help: 'HELP',
+  owner_more: 'MORE',
+  owner_ready_pick: 'READYLIST'
 };
 
 function ownerReplyToCommand(buttonReply) {
-  return buttonReply && OWNER_MENU_COMMANDS[buttonReply.id] ? OWNER_MENU_COMMANDS[buttonReply.id] : null;
+  if (!buttonReply || !buttonReply.id) return null;
+  const id = String(buttonReply.id);
+  if (OWNER_MENU_COMMANDS[id]) return OWNER_MENU_COMMANDS[id];
+  // "ready:<short>" (owner list row) and "READY:<short>" (kitchen ticket button)
+  const m = id.match(/^ready:([A-Za-z0-9-]{4,40})$/i);
+  return m ? `READY ${m[1]}` : null;
 }
 
 function dashboardConfigured() {
   return !!(process.env.FLOWS_DASHBOARD_FLOW_ID && process.env.FLOWS_TOKEN_SECRET && process.env.FLOWS_PRIVATE_KEY);
 }
 
-/** Tap menu for the restaurant owner (WhatsApp list message). Falls back to text help. */
+/** The "hi" menu for the owner: a status line and up to three tap buttons. */
 async function sendOwnerMenu(from, client) {
+  let status = '';
+  try {
+    const { total, counts } = await dashboardService.getTodaySummary(client.id);
+    status = `\n${total} order${total === 1 ? '' : 's'} today` +
+      (total ? `\n🆕 New ${counts.new} · 🍳 Preparing ${counts.preparing} · ✅ Ready ${counts.ready}` : '');
+  } catch (e) { /* menu still works without the numbers */ }
+  const closed = client.accepting_orders === false;
+  const body = `🍽 *${client.business_name || 'Your restaurant'}*\n${closed ? '🔴 Closed — not taking orders' : '🟢 Open — taking orders'}${status}`;
+  const result = await whatsappService.sendInteractiveButtons(from, body, [
+    { id: 'owner_orders', title: "Today's orders" },
+    closed ? { id: 'owner_open', title: 'Open restaurant' } : { id: 'owner_closed', title: 'Close restaurant' },
+    { id: 'owner_more', title: 'More options' }
+  ]);
+  if (!result || result.success === false) await whatsappService.sendTextMessage(from, OWNER_HELP_TEXT);
+}
+
+/** "More options" list. */
+async function sendOwnerMoreMenu(from, client) {
   const rows = [];
   if (dashboardConfigured()) rows.push({ id: 'owner_dashboard', title: 'Open dashboard', description: 'Orders, menu and settings' });
   rows.push(
-    { id: 'owner_orders', title: "Today's orders", description: "See what's still open" },
-    client.accepting_orders === false
-      ? { id: 'owner_open', title: 'Open restaurant', description: 'Start taking orders again' }
-      : { id: 'owner_closed', title: 'Close restaurant', description: 'Pause new orders' },
+    { id: 'owner_ready_pick', title: 'Mark an order ready', description: 'Pick from your open orders' },
     { id: 'owner_help', title: 'Text commands', description: 'READY, OUT, IN, PRICE, INFO' }
   );
-  const result = await whatsappService.sendInteractiveList(
-    from, `👋 ${client.business_name || 'Your restaurant'} — what would you like to do?`, 'Choose', rows, 'Restaurant menu'
-  );
+  const result = await whatsappService.sendInteractiveList(from, 'What would you like to do?', 'Choose', rows, 'More options');
   if (!result || result.success === false) await whatsappService.sendTextMessage(from, OWNER_HELP_TEXT);
+}
+
+/** Open orders as a tap list; tapping a row marks that order ready. */
+async function sendReadyPicker(from, client) {
+  const { orders } = await dashboardService.getTodaySummary(client.id);
+  const open = dashboardService.activeOrders(orders).filter(o => o.group !== 'ready');
+  if (open.length === 0) {
+    await whatsappService.sendTextMessage(from, `✅ Nothing waiting — no open orders to mark ready.`);
+    return;
+  }
+  const rows = [];
+  for (const o of open.slice(0, 10)) {
+    const items = await db.getOrderItems(o.id, client.id);
+    const count = items.reduce((n, i) => n + Number(i.quantity || 0), 0);
+    rows.push({
+      id: `ready:${dashboardService.shortId(o)}`,
+      title: `#${dashboardService.shortId(o)}`,
+      description: `${o.customer_name ? o.customer_name + ' · ' : ''}${o.order_type === 'delivery' ? 'Delivery' : 'Pickup'} · ${count} item${count === 1 ? '' : 's'} · ${formatNaira(o.total_amount)}`
+    });
+  }
+  const result = await whatsappService.sendInteractiveList(from, `Tap an order to mark it *ready* and notify the customer.`, 'Open orders', rows, 'Open orders');
+  if (!result || result.success === false) await whatsappService.sendTextMessage(from, await dashboardService.buildOrdersText(client.id));
 }
 
 /** Send the owner their dashboard Flow (opens live data via the Flow endpoint). */
@@ -403,6 +455,45 @@ async function openOwnerDashboard(from, client) {
 }
 
 /**
+ * Mark an order ready and tell the customer. Used by the READY text command AND
+ * the "Mark ready" buttons (kitchen ticket + owner list). Safe to tap twice.
+ */
+async function markOrderReady({ from, client, ref: rawRef }) {
+  const clientId = client.id;
+  const ref = String(rawRef).toUpperCase().replace(/\s+/g, '');
+  const order = await db.getOrderByShortReference(ref, clientId, ['approved', 'in_progress']);
+  if (!order) {
+    // Say why: already ready / cancelled / unknown — not a bare "not found".
+    const any = await db.getOrderByShortReference(ref, clientId, ['ready_for_customer', 'cancelled', 'rejected', 'completed']);
+    let reply;
+    if (any && any.status === 'ready_for_customer') reply = `✅ Order #${ref} is already marked ready.`;
+    else if (any && (any.status === 'cancelled' || any.status === 'rejected')) reply = `❌ Order #${ref} was cancelled — nothing to prepare.`;
+    else reply = `❌ No order #${ref} found that is ready to release.`;
+    await whatsappService.sendTextMessage(from, reply);
+    return { handled: true, action: 'ready_not_found', order: null, reply };
+  }
+  await db.updateOrderStatus(order.id, 'ready_for_customer', clientId);
+  const shortId = String(order.id).slice(0, 8).toUpperCase();
+  if (order.customer_phone) {
+    await whatsappService.sendTextMessage(
+      order.customer_phone,
+      whatsappService.buildRestaurantReadyMessage({ orderId: order.id, orderType: order.order_type })
+    );
+  }
+  const reply = `✅ Order #${shortId} marked ready — customer notified.`;
+  await whatsappService.sendTextMessage(from, reply);
+  return { handled: true, action: 'ready', order, reply };
+}
+
+/** The restaurant's ops contact OR kitchen contact — both receive tickets and may tap "Mark ready". */
+function isRestaurantStaffSender(phone, client) {
+  if (!client || !phone) return false;
+  const p = cleanPhone(phone);
+  return p === cleanPhone(client.operations_contact_phone)
+    || (!!client.kitchen_contact_phone && p === cleanPhone(client.kitchen_contact_phone));
+}
+
+/**
  * Handle OUT/IN/CLOSED/OPEN/READY merchant commands. Only fires when the
  * sender is the client's operations_contact_phone. Any other text from an ops
  * contact: unless it is a recognized command it is NOT treated as a customer
@@ -420,26 +511,7 @@ async function processMerchantCommand({ from, client, text }) {
   // READY <short> — same shape as the seller READY command, but sender is the
   // restaurant's operations contact (not the business line).
   const readyMatch = trimmed.match(/^READY\s+([A-Za-z0-9-]{4,40})$/i);
-  if (readyMatch) {
-    const ref = String(readyMatch[1]).toUpperCase().replace(/\s+/g, '');
-    const order = await db.getOrderByShortReference(ref, clientId, ['approved', 'in_progress']);
-    if (!order) {
-      const reply = `❌ No order #${ref} found that is ready to release.`;
-      await whatsappService.sendTextMessage(from, reply);
-      return { handled: true, action: 'ready_not_found', order: null, reply };
-    }
-    await db.updateOrderStatus(order.id, 'ready_for_customer', clientId);
-    const shortId = String(order.id).slice(0, 8).toUpperCase();
-    if (order.customer_phone) {
-      await whatsappService.sendTextMessage(
-        order.customer_phone,
-        whatsappService.buildRestaurantReadyMessage({ orderId: order.id, orderType: order.order_type })
-      );
-    }
-    const reply = `✅ Order #${shortId} marked ready — customer notified.`;
-    await whatsappService.sendTextMessage(from, reply);
-    return { handled: true, action: 'ready', order, reply };
-  }
+  if (readyMatch) return markOrderReady({ from, client, ref: readyMatch[1] });
 
   // OUT <item> / IN <item> — toggle menu availability by fuzzy name match.
   const availabilityMatch = trimmed.match(/^(OUT|IN)\s+(.+)$/i);
@@ -531,6 +603,14 @@ async function processMerchantCommand({ from, client, text }) {
   }
 
   // HELP — the command list. MENU / HI / HELLO / HEY — the tap menu.
+  if (/^MORE$/i.test(trimmed)) {
+    await sendOwnerMoreMenu(from, client);
+    return { handled: true, action: 'more', order: null, reply: null };
+  }
+  if (/^READYLIST$/i.test(trimmed)) {
+    await sendReadyPicker(from, client);
+    return { handled: true, action: 'ready_picker', order: null, reply: null };
+  }
   if (/^HELP$/i.test(trimmed)) {
     await whatsappService.sendTextMessage(from, OWNER_HELP_TEXT);
     return { handled: true, action: 'help', order: null, reply: OWNER_HELP_TEXT };
@@ -579,12 +659,34 @@ async function notifyKitchen(client, pending, order, etaRange) {
   const templateName = process.env.KITCHEN_TICKET_TEMPLATE;
   const templateLang = process.env.KITCHEN_TICKET_TEMPLATE_LANG || 'en';
 
+  // v2 ticket (7 variables + a "Mark ready" quick-reply button). Used first when
+  // KITCHEN_TICKET_TEMPLATE_V2 is set; any failure falls through to the old template.
+  const v2Name = process.env.KITCHEN_TICKET_TEMPLATE_V2;
+  const v2Params = [
+    shortId,
+    pending.customer_name || 'Not given',
+    order.order_type === 'pickup'
+      ? 'Pickup'
+      : `Delivery${order.delivery_location ? ` — ${order.delivery_location}` : ''}`,
+    itemsLine,
+    formatNaira(order.total_amount),
+    `${etaRange.string} min`,
+    pending.addon_to ? `Add-on to #${pending.addon_to}` : 'None'
+  ];
+
   for (const phone of targets) {
     try {
       // Template FIRST when configured. A free-form text to someone outside
       // the 24h window is ACCEPTED by the API and only fails later (status
       // webhook, error 131047) — we can't see that here, so text can't be
       // trusted as the primary route. Templates always deliver.
+      if (v2Name) {
+        const v2 = await whatsappService.sendTemplateMessage(
+          phone, v2Name, process.env.KITCHEN_TICKET_TEMPLATE_V2_LANG || 'en', v2Params, [`READY:${shortId}`]
+        );
+        if (v2 && v2.success === true) return { ok: true, via: `template_v2:${phone}` };
+        console.warn(`⚠️ v2 ticket template failed for ${phone} — falling back to the old template.`);
+      }
       if (templateName) {
         const tResult = await whatsappService.sendTemplateMessage(
           phone, templateName, templateLang,
@@ -1018,6 +1120,14 @@ async function handleRestaurantMessage({ from, client, conversation, messageType
 
   // A 👍 reaction to one of our messages is not a message — never answer it.
   if (messageType === 'reaction') return { handled: true, status: 'ignored_reaction' };
+
+  // "Mark ready" tapped on a kitchen ticket (template quick-reply, payload READY:<short>).
+  // Handled before any customer logic, and only for the restaurant's own phones.
+  if (buttonReply && /^READY:/i.test(String(buttonReply.id || '')) && isRestaurantStaffSender(from, client)) {
+    const ref = String(buttonReply.id).slice(6);
+    const r = await markOrderReady({ from, client, ref });
+    return { handled: true, status: `merchant_${r.action}`, reply: r.reply, detail: 'ticket_button' };
+  }
 
   // --- Stale-state guard: an abandoned half-finished order expires, so a
   //     customer returning later starts clean instead of being stuck.

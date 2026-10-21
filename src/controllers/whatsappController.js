@@ -110,9 +110,18 @@ router.post('/', async (req, res) => {
     // arrive as their own message types — extracted so the restaurant flow can
     // honor them without disturbing the text-only B2B path below.
     // List-menu taps (owner menu) are treated like button taps: { id, title }.
+    // Template quick-reply buttons (kitchen ticket "Mark ready") arrive as
+    // message.type === 'button' with { payload, text }.
     const buttonReply = message.interactive && message.interactive.type === 'button_reply'
       ? message.interactive.button_reply
-      : (message.interactive && message.interactive.type === 'list_reply' ? message.interactive.list_reply : null);
+      : (message.interactive && message.interactive.type === 'list_reply'
+        ? message.interactive.list_reply
+        : (message.type === 'button' && message.button
+          ? { id: message.button.payload || message.button.text, title: message.button.text }
+          : null));
+    if (message.type === 'button') {
+      console.log(`🔘 Template button tap from ${from}: payload="${message.button && message.button.payload}" text="${message.button && message.button.text}"`);
+    }
 
     // A submitted/closed Flow sends a flow-response message. The dashboard does
     // its work through the Flow endpoint, so there is nothing to answer here.
@@ -150,7 +159,7 @@ router.post('/', async (req, res) => {
         from,
         client,
         conversation,
-        messageType,
+        messageType: messageType === 'button' ? 'interactive' : messageType,
         text: textBody,
         buttonReply,
         location,

@@ -62,7 +62,7 @@ async function sendTextMessage(to, body) {
  * customer-service window, unlike free-form text). bodyParams fill {{1}},
  * {{2}}... in order. Never throws.
  */
-async function sendTemplateMessage(to, templateName, languageCode, bodyParams = []) {
+async function sendTemplateMessage(to, templateName, languageCode, bodyParams = [], quickReplyPayloads = []) {
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
   if (!phoneNumberId || !accessToken) {
@@ -78,9 +78,19 @@ async function sendTemplateMessage(to, templateName, languageCode, bodyParams = 
     template: {
       name: templateName,
       language: { code: languageCode || 'en' },
-      components: bodyParams.length
-        ? [{ type: 'body', parameters: bodyParams.map(v => ({ type: 'text', text: clean(v) })) }]
-        : []
+      components: [
+        ...(bodyParams.length
+          ? [{ type: 'body', parameters: bodyParams.map(v => ({ type: 'text', text: clean(v) })) }]
+          : []),
+        // One entry per quick-reply button on the template, in button order. The
+        // payload comes back in the webhook when the button is tapped.
+        ...quickReplyPayloads.map((payload, i) => ({
+          type: 'button',
+          sub_type: 'quick_reply',
+          index: String(i),
+          parameters: [{ type: 'payload', payload: String(payload).slice(0, 200) }]
+        }))
+      ]
     }
   };
   try {
