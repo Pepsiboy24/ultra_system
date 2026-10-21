@@ -385,12 +385,20 @@ async function sendOwnerMenu(from, client) {
   } catch (e) { /* menu still works without the numbers */ }
   const closed = client.accepting_orders === false;
   const body = `🍽 *${client.business_name || 'Your restaurant'}*\n${closed ? '🔴 Closed — not taking orders' : '🟢 Open — taking orders'}${status}`;
-  const result = await whatsappService.sendInteractiveButtons(from, `${body}\n\n_Type *help* for text commands._`, [
+  const result = await whatsappService.sendInteractiveButtons(from, body, [
     { id: 'owner_orders', title: "Today's orders" },
     { id: 'owner_ready_pick', title: 'Mark order ready' },
     closed ? { id: 'owner_open', title: 'Open restaurant' } : { id: 'owner_closed', title: 'Close restaurant' }
   ]);
-  if (!result || result.success === false) await whatsappService.sendTextMessage(from, OWNER_HELP_TEXT);
+  if (!result || result.success === false) {
+    await whatsappService.sendTextMessage(from, OWNER_HELP_TEXT);
+    return;
+  }
+  // WhatsApp allows only 3 reply buttons per message, so the rest follow in a second message.
+  await whatsappService.sendInteractiveButtons(from, `⚙️ *More*`, [
+    { id: 'owner_dashboard', title: 'Open dashboard' },
+    { id: 'owner_help', title: 'Text commands' }
+  ]);
 }
 
 /** "More options" list. */
@@ -455,7 +463,7 @@ async function sendReadyPicker(from, client) {
 /** Send the owner their dashboard Flow (opens live data via the Flow endpoint). */
 async function openOwnerDashboard(from, client) {
   if (!dashboardConfigured()) {
-    const reply = `The dashboard isn't set up yet. You can still use text commands — type HELP.`;
+    const reply = `📊 The dashboard isn't available yet — we're still setting it up. For now, use *Today's orders* and *Mark order ready* from the menu (type *hi*).`;
     await whatsappService.sendTextMessage(from, reply);
     return { handled: true, action: 'dashboard_unavailable', order: null, reply };
   }
@@ -472,7 +480,7 @@ async function openOwnerDashboard(from, client) {
     draft
   }) : { success: false };
   if (!result.success) {
-    const reply = `Sorry, I couldn't open the dashboard just now. Please try again, or type ORDERS for today's orders.`;
+    const reply = `📊 The dashboard isn't available yet — we're still setting it up. For now, use *Today's orders* and *Mark order ready* from the menu (type *hi*).`;
     await whatsappService.sendTextMessage(from, reply);
     return { handled: true, action: 'dashboard_failed', order: null, reply };
   }
