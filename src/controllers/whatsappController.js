@@ -79,6 +79,16 @@ router.post('/', async (req, res) => {
           if (status.errors.some(e => Number(e.code) === 131047)) {
             console.error(`🚨 UNDELIVERED (24h window): ${status.recipient_id} has not messaged this number in 24h, so a free-form message was dropped. Kitchen/alert numbers need an approved template (KITCHEN_TICKET_TEMPLATE) or must message the bot daily.`);
           }
+          // Tell the operator when it was the RESTAURANT's phone that missed a message.
+          try {
+            const bp = value?.metadata?.display_phone_number;
+            const failedClient = bp ? await db.getClientByPhone(bp) : null;
+            if (failedClient && failedClient.business_category === 'restaurant') {
+              await restaurantService.alertDeliveryFailure({ client: failedClient, recipient: status.recipient_id, errors: status.errors });
+            }
+          } catch (alertError) {
+            console.error(`❌ delivery-failure alert handling failed: ${alertError.message}`);
+          }
         }
       } else {
         console.log('💡 Info: Webhook event does not contain a message payload (e.g. standard status update/read receipt).');

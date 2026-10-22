@@ -60,10 +60,20 @@ function describeOrder(o) {
   return `#${shortId(o)} · ${type}${who} · ${formatNaira(o.total_amount)} · ${STATUS_LABEL[o.group] || o.status}`;
 }
 
+/** Merge rows of the same product (an add-on can repeat a dish): [{product_name, quantity}, ...]. */
+function aggregateItems(items) {
+  const byName = new Map();
+  for (const i of items || []) {
+    const key = i.product_name || 'Item';
+    byName.set(key, (byName.get(key) || 0) + Number(i.quantity || 0));
+  }
+  return [...byName.entries()].map(([product_name, quantity]) => ({ product_name, quantity }));
+}
+
 /** "2x Jollof Rice, 1x Chapman" for one order (best effort). */
 async function itemsLine(order, clientId) {
   try {
-    const items = await db.getOrderItems(order.id, clientId);
+    const items = aggregateItems(await db.getOrderItems(order.id, clientId));
     return items.map(i => `${i.quantity}x ${i.product_name}`).join(', ');
   } catch (e) { return ''; }
 }
@@ -89,10 +99,10 @@ async function buildOrdersText(clientId, now = new Date()) {
     );
   }
   const more = active.length > 12 ? `\n\n…and ${active.length - 12} more` : '';
-  return `${head}\n\n${blocks.join('\n\n')}${more}\n\nTo mark one ready, tap *More options → Mark an order ready*.`;
+  return `${head}\n\n${blocks.join('\n\n')}${more}\n\nTo mark one ready, type *hi* and tap *Mark order ready*.`;
 }
 
 module.exports = {
   startOfTodayWatIso, formatWatTime, getTodaySummary, summaryLine, activeOrders,
-  describeOrder, buildOrdersText, shortId, STATUS_LABEL
+  describeOrder, buildOrdersText, shortId, aggregateItems, STATUS_LABEL
 };

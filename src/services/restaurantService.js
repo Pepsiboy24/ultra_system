@@ -433,7 +433,7 @@ async function sendReadyPicker(from, client) {
   if (open.length <= READY_BUTTON_ORDERS_MAX) {
     await whatsappService.sendTextMessage(from, `👇 Tap *Mark ready* on an order when it's done:`);
     for (const o of open) {
-      const items = (await db.getOrderItems(o.id, client.id)).map(i => `${i.quantity}x ${i.product_name}`).join(', ');
+      const items = dashboardService.aggregateItems(await db.getOrderItems(o.id, client.id)).map(i => `${i.quantity}x ${i.product_name}`).join(', ');
       const id = dashboardService.shortId(o);
       const body = `${o.group === 'preparing' ? '🍳' : '🆕'} *#${id}* · ${o.order_type === 'delivery' ? 'Delivery' : 'Pickup'}\n` +
         `${o.customer_name ? o.customer_name + ' — ' : ''}${items || 'items not available'}\n` +
@@ -706,6 +706,13 @@ async function notifyKitchen(client, pending, order, etaRange) {
     `${etaRange.string} min`,
     pending.addon_to ? `Add-on to #${pending.addon_to}` : 'None'
   ];
+  if (pending.addon_merge) {
+    // An add-on merged into an order the kitchen already has: show only what is new.
+    v2Params[0] = `${shortId} (ADD-ON)`;
+    v2Params[4] = `+${formatNaira(pending.addon_merge.addonAmount)} (order now ${formatNaira(pending.addon_merge.newTotal)})`;
+    v2Params[5] = 'With the original order';
+    v2Params[6] = 'Added to this order';
+  }
 
   for (const phone of targets) {
     try {
@@ -742,6 +749,43 @@ async function notifyKitchen(client, pending, order, etaRange) {
  * Tell the platform operator (ALERT_PHONE) that a kitchen could not be
  * reached, so a human can phone the restaurant. Best-effort; always logged.
  */
+/**
+ * A message WhatsApp accepted but later FAILED to deliver (status webhook). When
+ * the recipient is the restaurant's own phone (a new-order ticket, a ready
+ * confirmation), the operator (ALERT_PHONE) is told — otherwise a failed ticket
+ * is only visible in the logs. Failures to customers are logged, not alerted.
+ */
+async function alertDeliveryFailure({ client, recipient, errors }) {
+  const err = (Array.isArray(errors) && errors[0]) || {};
+  const detail = `${err.code || '?'} ${err.title || err.message || ''}`.trim();
+  if (!isRestaurantStaffSender(recipient, client)) {
+    console.warn(`⚠️ Delivery failed to a customer (${recipient}): ${detail}`);
+    return { alerted: false, reason: 'customer' };
+  }
+  const msg = `🚨 DELIVERY FAILED — ${client.business_name || client.id}\n` +
+    `A message to the restaurant phone ${recipient} did not arrive (${detail}).\n` +
+    `A new-order ticket may not have reached the kitchen — please check with the restaurant now.`;
+  console.error(`🚨 ${msg.replace(/\n/g, ' | ')}`);
+  const alertPhone = process.env.ALERT_PHONE;
+  if (!alertPhone || cleanPhone(alertPhone) === cleanPhone(recipient)) return { alerted: false, reason: 'no_alert_phone' };
+  try {
+    const templateName = process.env.KITCHEN_TICKET_TEMPLATE;
+    let sent = false;
+    const direct = await whatsappService.sendTextMessage(alertPhone, msg);
+    sent = !!(direct && direct.success === true);
+    if (!sent && templateName) {
+      const t = await whatsappService.sendTemplateMessage(alertPhone, templateName,
+        process.env.KITCHEN_TICKET_TEMPLATE_LANG || 'en',
+        ['DELIVERY-FAILED', `${client.business_name || ''}: message to ${recipient} failed`, '-', detail]);
+      sent = !!(t && t.success === true);
+    }
+    return { alerted: sent, reason: sent ? 'sent' : 'send_failed' };
+  } catch (error) {
+    console.error(`❌ alertDeliveryFailure failed: ${error.message}`);
+    return { alerted: false, reason: 'exception' };
+  }
+}
+
 async function alertOperator(client, order, customerPhone, pending, reason) {
   const shortId = String(order.id).slice(0, 8).toUpperCase();
   const msg = `🚨 KITCHEN NOT REACHED — ${client.business_name || client.id}\n` +
@@ -779,6 +823,47 @@ async function alertOperator(client, order, customerPhone, pending, reason) {
  * @param {Object} pending - Conversation pending_order_data
  * @returns {Promise<{ status: string, order: Object, etaRange: { min: number, max: number, string: string } }>}
  */
+/**
+ * An add-on to an order the kitchen is still working on is MERGED into that
+ * order: the items are added to it and its total goes up, so there is one order
+ * and one "ready". The kitchen gets a ticket showing only what was added.
+ * Returns null (caller creates a normal new order) if the original is gone/ready.
+ */
+async function mergeAddonIntoOrder(customerPhone, client, clientId, pending) {
+  const original = await db.getOrderByShortReference(pending.addon_to, clientId, ['approved', 'in_progress']);
+  if (!original || String(original.customer_phone) !== String(customerPhone)) return null;
+
+  await db.createOrderItems(pending.items.map(item => ({
+    order_id: original.id,
+    product_id: item.product_id,
+    quantity: item.quantity,
+    unit_price: item.unit_price
+  })));
+  const addonAmount = Number(pending.total_amount) || 0;
+  const newTotal = parseFloat((Number(original.total_amount) + addonAmount).toFixed(2));
+  await db.updateOrderTotal(original.id, newTotal, clientId);
+  const merged = { ...original, total_amount: newTotal };
+  const shortId = String(original.id).slice(0, 8).toUpperCase();
+  console.log(`➕ Add-on merged into order ${original.id}: +${addonAmount} → ${newTotal}`);
+
+  const ticketPending = {
+    ...pending,
+    customer_name: pending.customer_name || original.customer_name || null,
+    addon_merge: { addonAmount, newTotal }
+  };
+  const kitchen = await notifyKitchen(client, ticketPending, merged, computeEtaRange(0));
+  console.log(`👨🍳 Kitchen notification for add-on to ${original.id}: ${kitchen.ok ? `sent via ${kitchen.via}` : `FAILED (${kitchen.via})`}`);
+  if (!kitchen.ok) await alertOperator(client, merged, customerPhone, ticketPending, kitchen.via);
+
+  const added = pending.items.map(i => `${i.quantity}x ${i.product_name}`).join(', ');
+  const body = kitchen.ok
+    ? `✅ Added to your order #${shortId}: ${added}\n💰 New total: ${formatNaira(newTotal)}\n🏃 It'll be ready together with the rest of your order.`
+    : `✅ Added to your order #${shortId}: ${added}\n💰 New total: ${formatNaira(newTotal)}\nWe're confirming the change with the kitchen right now and will message you shortly. 🙏`;
+  await whatsappService.sendTextMessage(customerPhone, body);
+  await db.clearConversationState(customerPhone);
+  return { status: 'addon_merged', order: merged };
+}
+
 async function finalizeRestaurantOrder(customerPhone, client, pending) {
   const clientId = pending.client_id || client.id;
   const fulfillment = pending.fulfillment || 'pickup';
@@ -791,6 +876,13 @@ async function finalizeRestaurantOrder(customerPhone, client, pending) {
   // now, fulfillment + location complete -> straight to kitchen + ETA.
 
   try {
+    // Add-on to an order the kitchen already has: merge it (see mergeAddonIntoOrder).
+    if (pending.addon_to) {
+      const merged = await mergeAddonIntoOrder(customerPhone, client, clientId, pending);
+      if (merged) return merged;
+      pending.addon_to = null; // original already ready/cancelled: this is a normal new order
+    }
+
     // Guarantee the per-client audit placeholder supplier exists (idempotent).
     // Without this, a live client that never went through B2B onboarding has no
     // placeholder supplier row, and createOrder fails with a supplier_id FK
@@ -1756,6 +1848,18 @@ async function cancelRestaurantOrder(from, client) {
  * If the client offers only ONE option, skip the buttons and proceed directly.
  */
 async function advanceAfterConfirm(from, client, pending) {
+  // An add-on inherits pickup/delivery (and the address) from the order it joins.
+  if (pending.addon_to) {
+    const original = await db.getOrderByShortReference(pending.addon_to, client.id, ['approved', 'in_progress']);
+    if (original && String(original.customer_phone) === String(from)) {
+      pending.fulfillment = original.order_type || 'pickup';
+      pending.delivery_location = original.delivery_location || null;
+      pending.customer_name = pending.customer_name || original.customer_name || null;
+      return finalizeRestaurantOrder(from, client, pending);
+    }
+    pending.addon_to = null;
+  }
+
   const offers = chooseFulfillment(client);
 
   if (offers.length === 0) {
@@ -2018,6 +2122,26 @@ function sanitizeName(raw) {
 }
 
 /** A usable name has at least 2 letters and at most 4 words. */
+// Words that are commands, greetings or order talk — never a customer's name.
+const NOT_A_NAME_WORDS = new Set([
+  'hi', 'hello', 'hey', 'hiya', 'menu', 'yes', 'yep', 'no', 'nope', 'ok', 'okay', 'cancel', 'help',
+  'order', 'orders', 'dashboard', 'ready', 'price', 'info', 'out', 'pickup', 'pick', 'delivery', 'deliver',
+  'thanks', 'thank', 'please', 'pls', 'abeg', 'good', 'morning', 'afternoon', 'evening', 'confirm',
+  'what', 'how', 'when', 'where', 'why', 'who', 'which', 'add', 'remove', 'want', 'give'
+]);
+
+/** True when the typed "name" is really a command, greeting, or a dish from the menu. */
+function looksLikeNotAName(typed, menu) {
+  const tokens = String(typed || '').toLowerCase().split(/[^\p{L}]+/u).filter(Boolean);
+  if (tokens.length === 0) return true;
+  if (tokens.some(t => NOT_A_NAME_WORDS.has(t))) return true;
+  const dishWords = new Set();
+  for (const m of menu || []) {
+    for (const w of String(m.name || '').toLowerCase().split(/[^\p{L}]+/u)) if (w.length >= 3) dishWords.add(w);
+  }
+  return tokens.some(t => t.length >= 3 && dishWords.has(t));
+}
+
 function isPlausibleName(name) {
   if (!name) return false;
   const letters = (name.match(/\p{L}/gu) || []).length;
@@ -2104,7 +2228,9 @@ async function handleAwaitingName({ from, client, messageType, trimmedText, butt
       }
 
       const typed = sanitizeName(trimmedText);
-      if (trimmedText.length <= 40 && isPlausibleName(typed)) {
+      let menuForNameCheck = [];
+      try { menuForNameCheck = await db.getClientMenu(client.id); } catch (e) { /* skip dish check */ }
+      if (trimmedText.length <= 40 && isPlausibleName(typed) && !looksLikeNotAName(typed, menuForNameCheck)) {
         name = typed;
       } else {
         return askAgain(`That doesn't look like a name. `);
@@ -2130,6 +2256,7 @@ async function handleAwaitingName({ from, client, messageType, trimmedText, butt
 
 module.exports = {
   handleRestaurantMessage,
+  alertDeliveryFailure,
   processMerchantCommand,
   isRestaurantOpsSender,
   chooseFulfillment,
@@ -2143,6 +2270,7 @@ module.exports = {
   STATE_RESOLVING_ITEMS,
   STATE_AWAITING_NAME,
   sanitizeName,
+  looksLikeNotAName,
   isPlausibleName,
   planOrderItems,
   matchResolutionReply,

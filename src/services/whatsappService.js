@@ -710,7 +710,7 @@ function formatRestaurantItems(items) {
 function buildRestaurantConfirmBody(pending) {
   return (
     (pending.addon_to
-      ? `📋 Please confirm this add-on to your order #${pending.addon_to} (the kitchen gets it as a linked extra ticket):\n\n`
+      ? `📋 Please confirm this add-on to your order #${pending.addon_to} (it will be added to that order and the kitchen will be told):\n\n`
       : `📋 Please confirm your order:\n\n`) +
     `${formatRestaurantItems(pending.items)}\n\n` +
     `Total: ${formatNaira(pending.total_amount)}`

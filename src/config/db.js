@@ -554,6 +554,24 @@ async updateOrderInvoiceUrl(orderId, invoiceUrl, clientId = null) {
     }
   },
 
+  /** Set an order's total (used when an add-on is merged into an existing order). */
+  async updateOrderTotal(orderId, total, clientId = null) {
+    if (!isMock) {
+      let query = supabase.from('orders').update({ total_amount: total }).eq('id', orderId);
+      if (clientId) query = query.eq('client_id', clientId);
+      const { data, error } = await query.select();
+      if (error) throw new Error(`Failed to update order total in Supabase: ${error.message}`);
+      return data && data.length > 0 ? data[0] : null;
+    } else {
+      const data = readMockDb();
+      const order = data.orders.find(o => o.id === orderId && (!clientId || o.client_id === clientId));
+      if (!order) return null;
+      order.total_amount = total;
+      writeMockDb(data);
+      return order;
+    }
+  },
+
   /**
    * Find the NEWEST-first match of an order by its SHORT id prefix (first 8
    * chars of the UUID, e.g. "ORD-ABC123" from "ord-abc123..."), optionally
