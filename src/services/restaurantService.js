@@ -1362,8 +1362,10 @@ async function getActiveOrderForAddOn(from, client) {
 
 // "can I add something to my order?" — no items named, so it is a request to
 // add, not an order. The bot cannot edit a placed order; it offers an add-on.
-const ADD_TO_PLACED_RE = /^\s*(?:(?:emm+|pls|please|abeg|ok|okay|hi|hello|hey)\s*,?\s*)*(?:(?:can|could|may)\s+i\s+(?:still\s+)?(?:add|include|put)(?:\s+(?:sth|something|more|another(?:\s+thing)?|anything(?:\s+else)?|extra|a\s+(?:thing|item)))?(?:\s+(?:more\s+)?to\s+(?:my|the|that|this)\s+order)?|(?:i\s+)?(?:want|wanna|would\s+like|need)\s+to\s+add(?:\s+(?:sth|something|more|another(?:\s+thing)?|anything|extra))?(?:\s+to\s+(?:my|the|that|this)\s+order)?|add\s+(?:sth|something|more|anything|extra)(?:\s+(?:more\s+)?to\s+(?:my|the|that|this)\s+order)?|add\s+to\s+(?:my|the|that|this)\s+order|i\s+(?:forgot|want)\s+to\s+add(?:\s+something)?)\s*[?.!]*\s*$/i;
-const ADDON_KEYWORD_RE = /^\s*(?:(?:emm+|pls|please|abeg|ok|okay|and|also)\s*,?\s*)*(?:add|include)\b/i;
+const ADD_TO_PLACED_RE = /^\s*(?:(?:emm+|pls|please|abeg|ok|okay|hi|hello|hey)\s*,?\s*)*(?:(?:can|could|may)\s+i\s+(?:still\s+)?(?:add|include|put)(?:\s+(?:sth|something|more|another(?:\s+thing)?|anything(?:\s+else)?|extra|a\s+(?:thing|item)))?(?:\s+(?:more\s+)?to\s+(?:my|the|that|this)\s+order)?|(?:i\s+)?(?:want|wanna|would\s+like|i'?d\s+like|need)\s+to\s+add(?:\s+(?:sth|something|more|another(?:\s+thing)?|anything|extra))?(?:\s+to\s+(?:my|the|that|this)\s+order)?|add\s+(?:sth|something|more|anything|extra)(?:\s+(?:more\s+)?to\s+(?:my|the|that|this)\s+order)?|add\s+to\s+(?:my|the|that|this)\s+order|i\s+(?:forgot|want)\s+to\s+add(?:\s+something)?)\s*[?.!]*\s*$/i;
+// While an order is open, any message that talks about adding to it is an add-on:
+// "add 2 coke", "I'd like to add 1 coke to my order", "also a zobo", "one more chapman".
+const ADDON_KEYWORD_RE = /\b(add|adding|include|also|extra|another|plus|one more|1 more|put)\b/i;
 
 /**
  * Fresh order (idle): menu-based AI match (matched / ambiguous / no_match per

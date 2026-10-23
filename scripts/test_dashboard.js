@@ -64,6 +64,21 @@ const req = (m, p, { cookie, post, hdr } = {}) => new Request(B + p, { method: m
   ok((await r.json()).ok === false, "another restaurant's session cannot touch this order");
   const stranger = await flows.signFlowToken({ clientId: 'cli-002', phone: '2340000000000' });
   ok((await dash.handle(req('GET', '/d/' + stranger))).status === 302 && (await dash.handle(req('GET', '/api/dash/orders', { cookie: (await dash.handle(req('GET', '/d/' + stranger))).headers.get('set-cookie').split(';')[0] }))).status === 401, 'session for a phone that is not the ops phone is refused');
+  // menu + open/paused
+  r = await dash.handle(req('GET', '/api/dash/menu', { cookie: ck })); const mj = await r.json();
+  ok(mj.items.length > 0 && mj.items.every(i => typeof i.available === 'boolean'), 'menu lists items with availability');
+  const it = mj.items[0];
+  r = await dash.handle(req('POST', '/api/dash/menu', { cookie: ck, post: { id: it.id, available: false } }));
+  ok((await r.json()).ok && (await (await dash.handle(req('GET', '/api/dash/menu', { cookie: ck }))).json()).items.find(i => i.id === it.id).available === false, 'sold-out toggle saves');
+  r = await dash.handle(req('POST', '/api/dash/menu', { cookie: ck, post: { id: it.id, price: 4200 } }));
+  ok((await r.json()).ok, 'price edit saves');
+  r = await dash.handle(req('POST', '/api/dash/menu', { cookie: ck, post: { id: it.id, price: -5 } }));
+  ok(r.status === 400, 'negative price refused');
+  r = await dash.handle(req('POST', '/api/dash/menu', { cookie: fck, post: { id: it.id, available: true } }));
+  ok(r.status === 404, "another restaurant cannot edit this restaurant's menu");
+  r = await dash.handle(req('POST', '/api/dash/open', { cookie: ck, post: { open: false } }));
+  ok((await db.getClientById('cli-002')).accepting_orders === false, 'Orders paused switch works');
+  await dash.handle(req('POST', '/api/dash/open', { cookie: ck, post: { open: true } }));
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exitCode = fail ? 1 : 0;
 })().catch(e => { console.error('TEST CRASHED', e); process.exitCode = 1; }).finally(() => { if (backup) fs.writeFileSync(MOCK, backup); });
