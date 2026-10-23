@@ -510,6 +510,29 @@ async function sendInteractiveButtons(to, body, buttons, footer) {
   }
 }
 
+/** Interactive link button ("cta_url"): opens the URL in the phone's browser. Never throws. */
+async function sendCtaUrl(to, body, label, url) {
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  if (!phoneNumberId || !accessToken) return { success: false, error: 'missing_credentials' };
+  try {
+    const response = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'interactive',
+        interactive: { type: 'cta_url', body: { text: body }, action: { name: 'cta_url', parameters: { display_text: String(label).slice(0, 20), url } } }
+      })
+    });
+    const data = await response.json();
+    if (!response.ok) { console.error('❌ WhatsApp CTA-URL Send Failed:', JSON.stringify(data)); return { success: false, error: data }; }
+    return { success: true, data };
+  } catch (err) {
+    console.error('❌ WhatsApp CTA-URL Send Exception:', err.message);
+    return { success: false, error: err.message };
+  }
+}
+
 /**
  * Send an interactive LIST message (up to 10 rows) — used for the owner menu.
  * rows: [{ id, title (<=24 chars), description (<=72 chars) }]. Never throws.
@@ -947,6 +970,7 @@ module.exports = {
   sendTemplateMessage,
   sendInteractiveButtons,
   sendInteractiveList,
+  sendCtaUrl,
   sendFlowMessage,
   sendConfirmCancelPrompt,
   sendFulfillmentPrompt,

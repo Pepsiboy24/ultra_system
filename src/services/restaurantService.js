@@ -460,30 +460,18 @@ async function sendReadyPicker(from, client) {
   if (!result || result.success === false) await whatsappService.sendTextMessage(from, await dashboardService.buildOrdersText(client.id));
 }
 
-/** Send the owner their dashboard Flow (opens live data via the Flow endpoint). */
+/** Send the owner a link button to the web dashboard (signed link, valid 30 min). */
 async function openOwnerDashboard(from, client) {
-  if (!dashboardConfigured()) {
-    const reply = `📊 The dashboard isn't available yet — we're still setting it up. For now, use *Today's orders* and *Mark order ready* from the menu (type *hi*).`;
+  const base = String(process.env.APP_BASE_URL || '').replace(/\/$/, '');
+  if (!base || !process.env.FLOWS_TOKEN_SECRET) {
+    const reply = `📊 The dashboard isn't set up yet. For now use *Today's orders* and *Mark order ready* from the menu (type *hi*).`;
     await whatsappService.sendTextMessage(from, reply);
     return { handled: true, action: 'dashboard_unavailable', order: null, reply };
   }
-  let token;
-  try { token = await flowsEndpoint.signFlowToken({ clientId: client.id, phone: from }); }
-  catch (e) { console.error(`❌ dashboard token failed: ${e.message}`); }
-  const draft = process.env.FLOWS_MODE !== 'published';
-  const result = token ? await whatsappService.sendFlowMessage({
-    to: from,
-    flowId: process.env.FLOWS_DASHBOARD_FLOW_ID,
-    flowToken: token,
-    cta: 'Open dashboard',
-    body: `📊 ${client.business_name || 'Your restaurant'} dashboard — tap to see today's orders.`,
-    draft
-  }) : { success: false };
-  if (!result.success) {
-    const reply = `📊 The dashboard isn't available yet — we're still setting it up. For now, use *Today's orders* and *Mark order ready* from the menu (type *hi*).`;
-    await whatsappService.sendTextMessage(from, reply);
-    return { handled: true, action: 'dashboard_failed', order: null, reply };
-  }
+  const token = await flowsEndpoint.signFlowToken({ clientId: client.id, phone: from }, 30 * 60 * 1000);
+  const url = `${base}/d/${token}`;
+  const sent = await whatsappService.sendCtaUrl(from, `📊 *${client.business_name || 'Your restaurant'}* dashboard\nTap to open (this link works for 30 minutes).`, 'Open dashboard', url);
+  if (!sent || sent.success === false) await whatsappService.sendTextMessage(from, `📊 Your dashboard (works for 30 minutes):\n${url}`);
   return { handled: true, action: 'dashboard', order: null, reply: null };
 }
 
@@ -491,7 +479,7 @@ async function openOwnerDashboard(from, client) {
  * Mark an order ready and tell the customer. Used by the READY text command AND
  * the "Mark ready" buttons (kitchen ticket + owner list). Safe to tap twice.
  */
-async function markOrderReady({ from, client, ref: rawRef }) {
+async function markOrderReady({ from, client, ref: rawRef, quiet = false }) {
   const clientId = client.id;
   const ref = String(rawRef).toUpperCase().replace(/\s+/g, '');
   const order = await db.getOrderByShortReference(ref, clientId, ['approved', 'in_progress']);
@@ -502,7 +490,7 @@ async function markOrderReady({ from, client, ref: rawRef }) {
     if (any && any.status === 'ready_for_customer') reply = `✅ Order #${ref} is already marked ready.`;
     else if (any && (any.status === 'cancelled' || any.status === 'rejected')) reply = `❌ Order #${ref} was cancelled — nothing to prepare.`;
     else reply = `❌ No order #${ref} found that is ready to release.`;
-    await whatsappService.sendTextMessage(from, reply);
+    if (!quiet) await whatsappService.sendTextMessage(from, reply);
     return { handled: true, action: 'ready_not_found', order: null, reply };
   }
   await db.updateOrderStatus(order.id, 'ready_for_customer', clientId);
@@ -514,8 +502,21 @@ async function markOrderReady({ from, client, ref: rawRef }) {
     );
   }
   const reply = `✅ Order #${shortId} marked ready — customer notified.`;
-  await whatsappService.sendTextMessage(from, reply);
+  if (!quiet) await whatsappService.sendTextMessage(from, reply);
   return { handled: true, action: 'ready', order, reply };
+}
+
+/** Restaurant-side cancel of an open order (web dashboard). Tells the customer. */
+async function cancelOrderByRestaurant({ client, ref: rawRef }) {
+  const ref = String(rawRef).toUpperCase().replace(/\s+/g, '');
+  const order = await db.getOrderByShortReference(ref, client.id, ['approved', 'in_progress']);
+  if (!order) return { ok: false, reason: 'not_found' };
+  await db.updateOrderStatus(order.id, 'cancelled', client.id);
+  if (order.customer_phone) {
+    await whatsappService.sendTextMessage(order.customer_phone,
+      `Sorry — ${client.business_name || 'the restaurant'} can't prepare your order #${ref}. Please contact them or place a new order. 🙏`);
+  }
+  return { ok: true, order };
 }
 
 /** The restaurant's ops contact OR kitchen contact — both receive tickets and may tap "Mark ready". */
@@ -2256,6 +2257,8 @@ async function handleAwaitingName({ from, client, messageType, trimmedText, butt
 
 module.exports = {
   handleRestaurantMessage,
+  markOrderReady,
+  cancelOrderByRestaurant,
   alertDeliveryFailure,
   processMerchantCommand,
   isRestaurantOpsSender,

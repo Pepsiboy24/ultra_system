@@ -41,6 +41,7 @@ const { default: supplierResponseTimeout } = await import('./services/supplierRe
 const { default: dailySummaryService } = await import('./services/dailySummaryService.js');
 const { default: menuResetService } = await import('./services/menuResetService.js');
 const { default: flowsEndpoint } = await import('./services/flowsEndpoint.js');
+const { default: webDashboard } = await import('./services/webDashboard.js');
 
 const PORT = Number(process.env.PORT) || 3000;
 app.listen(PORT);
@@ -118,6 +119,11 @@ async function verifyMetaSignature(request) {
 export default {
   async fetch(request) {
     const { pathname } = new URL(request.url);
+    // Owner web dashboard (opened from the WhatsApp link button).
+    if (pathname === '/d' || pathname.startsWith('/d/') || pathname.startsWith('/api/dash/')) {
+      const dashResponse = await webDashboard.handle(request);
+      if (dashResponse) return dashResponse;
+    }
     // WhatsApp Flows data endpoint (owner dashboard). Handled here, before
     // Express, because it needs the exact raw body and returns encrypted text/plain.
     if (pathname.replace(/\/+$/, '') === '/api/flows/endpoint') {
