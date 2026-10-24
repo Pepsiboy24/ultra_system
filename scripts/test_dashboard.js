@@ -79,6 +79,18 @@ const req = (m, p, { cookie, post, hdr } = {}) => new Request(B + p, { method: m
   r = await dash.handle(req('POST', '/api/dash/open', { cookie: ck, post: { open: false } }));
   ok((await db.getClientById('cli-002')).accepting_orders === false, 'Orders paused switch works');
   await dash.handle(req('POST', '/api/dash/open', { cookie: ck, post: { open: true } }));
+  // profile editing
+  r = await dash.handle(req('POST', '/api/dash/profile', { cookie: ck, post: { business_name: 'Suhas Kitchen Abuja', address: '5 Ahmadu Bello Way', opens_at: '08:00', closes_at: '21:30', info: 'We close at 9:30pm.', delivery: true, pickup: true } }));
+  const c3 = await db.getClientById('cli-002');
+  ok((await r.json()).ok && c3.business_name === 'Suhas Kitchen Abuja' && c3.address === '5 Ahmadu Bello Way' && c3.closes_at === '21:30' && c3.info_text === 'We close at 9:30pm.', 'profile saves name, address, hours and bot info');
+  r = await dash.handle(req('POST', '/api/dash/profile', { cookie: ck, post: { opens_at: '25:99' } }));
+  ok(r.status === 400, 'invalid opening time refused');
+  r = await dash.handle(req('POST', '/api/dash/profile', { cookie: ck, post: { delivery: false, pickup: false } }));
+  ok(r.status === 400, 'cannot turn off both delivery and pickup');
+  r = await dash.handle(req('POST', '/api/dash/profile', { cookie: ck, post: { business_name: '   ' } }));
+  ok(r.status === 400, 'empty business name refused');
+  r = await dash.handle(req('POST', '/api/dash/profile', { cookie: ck, post: { operations_contact_phone: '2340000000001', offers_delivery: false } }));
+  ok((await db.getClientById('cli-002')).operations_contact_phone === c2.operations_contact_phone, 'owner phone cannot be changed from the dashboard');
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exitCode = fail ? 1 : 0;
 })().catch(e => { console.error('TEST CRASHED', e); process.exitCode = 1; }).finally(() => { if (backup) fs.writeFileSync(MOCK, backup); });

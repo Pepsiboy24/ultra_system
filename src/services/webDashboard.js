@@ -45,7 +45,7 @@ async function ordersPayload(client) {
       time: dashboardService.formatWatTime(new Date(o.created_at))
     });
   }
-  return { business: client.business_name || 'Your restaurant', open: client.accepting_orders !== false, phone: client.operations_contact_phone || '', delivery: client.offers_delivery !== false, pickup: client.offers_pickup !== false, counts, total, orders: rows, updated: dashboardService.formatWatTime() };
+  return { business: client.business_name || 'Your restaurant', open: client.accepting_orders !== false, phone: client.operations_contact_phone || '', address: client.address || '', opens_at: client.opens_at || '', closes_at: client.closes_at || '', info: client.info_text || '', delivery: client.offers_delivery !== false, pickup: client.offers_pickup !== false, counts, total, orders: rows, updated: dashboardService.formatWatTime() };
 }
 
 async function handle(request) {
@@ -82,6 +82,24 @@ async function handle(request) {
       await db.setClientAcceptingOrders(sess.client.id, body.open === true);
       return json({ ok: true, message: body.open === true ? 'Taking orders' : 'Orders paused' });
     }
+    if (path === '/api/dash/profile') {
+      const f = {};
+      const str = (v, max) => String(v == null ? '' : v).trim().slice(0, max);
+      if (body.business_name !== undefined) { f.business_name = str(body.business_name, 80); if (!f.business_name) return json({ ok: false, message: 'Business name cannot be empty.' }, 400); }
+      if (body.address !== undefined) f.address = str(body.address, 200);
+      for (const k of ['opens_at', 'closes_at']) {
+        if (body[k] !== undefined) { const v = str(body[k], 5); if (v && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) return json({ ok: false, message: 'Use times like 08:00.' }, 400); f[k] = v; }
+      }
+      const del = typeof body.delivery === 'boolean' ? body.delivery : sess.client.offers_delivery !== false;
+      const pick = typeof body.pickup === 'boolean' ? body.pickup : sess.client.offers_pickup !== false;
+      if (!del && !pick) return json({ ok: false, message: 'Keep at least one of delivery or pickup on.' }, 400);
+      if (typeof body.delivery === 'boolean') f.offers_delivery = body.delivery;
+      if (typeof body.pickup === 'boolean') f.offers_pickup = body.pickup;
+      if (body.info !== undefined) f.info_text = str(body.info, 600) || null;
+      try { await db.updateClientProfile(sess.client.id, f); }
+      catch (e) { console.error('profile save failed: ' + e.message); return json({ ok: false, message: 'Could not save. If you added address or hours, run migration 0006 first.' }, 500); }
+      return json({ ok: true, message: 'Saved' });
+    }
     if (path === '/api/dash/menu') {
       const menu = await db.getClientMenu(sess.client.id);
       const item = menu.find(p => String(p.id) === String(body.id));   // must belong to THIS restaurant
@@ -109,7 +127,7 @@ async function handle(request) {
 }
 
 const PAGE = String.raw`<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name=theme-color content="#f2f2f7"><title>Dashboard</title><style>
-:root{--bg:#f2f2f7;--card:#fff;--ink:#000;--mut:#8e8e93;--line:rgba(60,60,67,.14);--blue:#007aff;--green:#34c759;--red:#ff3b30;--seg:rgba(118,118,128,.12)}
+:root{--bg:#f2f2f7;--card:#fff;--ink:#000;--mut:#8e8e93;--line:rgba(60,60,67,.14);--blue:#1daa61;--green:#1daa61;--red:#ff3b30;--seg:rgba(118,118,128,.12)}
 @media(prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--ink:#fff;--line:rgba(84,84,88,.5);--seg:rgba(118,118,128,.24)}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.35 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;padding-bottom:calc(84px + env(safe-area-inset-bottom))}
 .wrap{max-width:560px;margin:auto;padding:0 16px}header{padding:max(18px,env(safe-area-inset-top)) 0 4px;display:flex;align-items:flex-end;justify-content:space-between;gap:12px}
@@ -122,12 +140,12 @@ h1{margin:0;font-size:32px;font-weight:700;letter-spacing:-.5px}.sub{color:var(-
 .empty{text-align:center;color:var(--mut);padding:56px 0}.cap{color:var(--mut);font-size:13px;text-transform:uppercase;margin:18px 16px 6px}
 input.pr{width:92px;text-align:right;border:0;background:var(--seg);border-radius:8px;padding:7px 8px;color:var(--ink);font:inherit}
 nav{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:center;gap:0;background:color-mix(in srgb,var(--card) 82%,transparent);-webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);border-top:.5px solid var(--line);padding:8px 0 calc(8px + env(safe-area-inset-bottom))}
-nav button{flex:1;max-width:180px;border:0;background:none;color:var(--mut);font:600 11px inherit;font-family:inherit;display:grid;gap:2px;justify-items:center}nav button.on{color:var(--blue)}nav i{font-style:normal;font-size:22px}
+nav button{flex:1;max-width:180px;border:0;background:none;color:var(--mut);font:600 11px inherit;font-family:inherit;display:grid;gap:2px;justify-items:center}nav button.on{color:var(--blue)}nav svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .sheet{position:fixed;inset:0;background:rgba(0,0,0,.4);display:none;align-items:flex-end;justify-content:center;z-index:5}.sheet.show{display:flex}.sheet>div{background:var(--bg);width:100%;max-width:560px;border-radius:20px 20px 0 0;padding:16px 16px calc(20px + env(safe-area-inset-bottom));max-height:86vh;overflow:auto}
-.btn{display:block;width:100%;padding:14px;border-radius:12px;border:0;font:600 16px inherit;font-family:inherit;margin-top:10px;background:var(--card);color:var(--blue)}.btn.go{background:var(--green);color:#fff}.btn.no{color:var(--red)}.btn:disabled{opacity:.5}
+.fld{display:block;width:100%;border:0;background:none;color:var(--ink);font:inherit;text-align:right;padding:0;outline:none}textarea.fld{text-align:left;min-height:84px;resize:vertical}.btn{display:block;width:100%;padding:14px;border-radius:12px;border:0;font:600 16px inherit;font-family:inherit;margin-top:10px;background:var(--card);color:var(--blue)}.btn.go{background:var(--green);color:#fff}.btn.no{color:var(--red)}.btn:disabled{opacity:.5}
 #msg{position:fixed;left:50%;top:max(14px,env(safe-area-inset-top));transform:translateX(-50%);background:rgba(60,60,67,.92);color:#fff;padding:10px 16px;border-radius:99px;font-size:14px;display:none;z-index:9}
 </style></head><body><div class=wrap><header><div><h1 id=t>Orders</h1><div class=sub id=s></div></div><button class=sw id=sw aria-label="Taking orders"></button></header><div id=v></div></div>
-<nav><button id=n_orders><i>🧾</i>Orders</button><button id=n_menu><i>🍽</i>Menu</button><button id=n_profile><i>👤</i>Profile</button></nav>
+<nav><button id=n_orders><svg viewBox="0 0 24 24"><path d="M6 3h12v18H6zM9 8h6M9 12h6M9 16h4"/></svg>Orders</button><button id=n_menu><svg viewBox="0 0 24 24"><rect x=4 y=4 width=7 height=7 rx=1.5 /><rect x=13 y=4 width=7 height=7 rx=1.5 /><rect x=4 y=13 width=7 height=7 rx=1.5 /><rect x=13 y=13 width=7 height=7 rx=1.5 /></svg>Menu</button><button id=n_profile><svg viewBox="0 0 24 24"><circle cx=12 cy=8 r=4 /><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/></svg>Profile</button></nav>
 <div class=sheet id=sh><div id=shc></div></div><div id=msg></div><script>
 var S={tab:'orders',f:'new',d:null,m:null,busy:false};function $(i){return document.getElementById(i)}
 function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
@@ -138,7 +156,7 @@ function ini(n){return (n||'?').trim().split(/\s+/).map(function(w){return w[0]}
 function close(){$('sh').classList.remove('show')}$('sh').onclick=function(e){if(e.target===this)close()}
 function sheet(o){var c=$('shc');c.textContent='';c.appendChild(el('h1','','#'+o.ref));c.appendChild(el('div','sub',o.type+' · '+o.time+(o.customer?' · '+o.customer:'')));
 var l=el('div','list');l.style.marginTop='14px';o.items.forEach(function(i){var r=el('div','row');r.appendChild(el('span','g',i.q+'× '+i.name));l.appendChild(r)});var t=el('div','row');t.appendChild(el('b','g','Total'));t.appendChild(el('b','',o.total));l.appendChild(t);c.appendChild(l);
-if(o.address){var a=el('div','list');var r=el('div','row');r.appendChild(el('span','g','📍 '+o.address));a.appendChild(r);c.appendChild(a)}
+if(o.address){var a=el('div','list');var r=el('div','row');r.appendChild(el('span','g','Deliver to: '+o.address));a.appendChild(r);c.appendChild(a)}
 if(o.status!=='ready'){var g=el('button','btn go','Mark ready');g.onclick=function(){g.disabled=true;post('ready',{ref:o.ref},function(){close();load()})};c.appendChild(g)}
 var n=el('button','btn no','Cancel order');n.onclick=function(){if(!confirm('Cancel order #'+o.ref+'? The customer will be told.'))return;post('cancel',{ref:o.ref},function(){close();load()})};c.appendChild(n);
 var x=el('button','btn','Close');x.onclick=close;c.appendChild(x);$('sh').classList.add('show')}
@@ -149,12 +167,18 @@ function menu(){var v=$('v');v.textContent='';if(!S.m){v.appendChild(el('div','e
 S.m.forEach(function(p){var r=el('div','row');var g=el('div','g');g.appendChild(el('b','',p.name));g.appendChild(el('div','mut',p.available?'Available':'Sold out'));r.appendChild(g);
 var i=el('input','pr');i.type='number';i.inputMode='decimal';i.value=p.price;i.onchange=function(){post('menu',{id:p.id,price:i.value},function(j){if(!j.ok)i.value=p.price;else p.price=Number(i.value)})};r.appendChild(i);
 var s=el('button','sw'+(p.available?' on':''));s.setAttribute('aria-label','Available');s.onclick=function(){p.available=!p.available;post('menu',{id:p.id,available:p.available},function(){render()})};r.appendChild(s);l.appendChild(r)});v.appendChild(l)}
-function profile(){var d=S.d,v=$('v');v.textContent='';var l=el('div','list');[['Name',d.business],['Phone',d.phone],['Delivery',d.delivery?'On':'Off'],['Pickup',d.pickup?'On':'Off']].forEach(function(k){var r=el('div','row');r.appendChild(el('span','g',k[0]));r.appendChild(el('span','mut',k[1]));l.appendChild(r)});v.appendChild(l);v.appendChild(el('div','sub','Editing profile details is coming next.'))}
+function field(l,label,val,type,key){var r=el('label','row');r.appendChild(el('span','g',label));var i=el('input','fld');i.type=type||'text';i.value=val||'';i.id='f_'+key;r.appendChild(i);l.appendChild(r)}
+function toggle(l,label,on,key){var r=el('div','row');r.appendChild(el('span','g',label));var s=el('button','sw'+(on?' on':''));s.id='t_'+key;s.onclick=function(){s.classList.toggle('on')};r.appendChild(s);l.appendChild(r)}
+function profile(){var d=S.d,v=$('v');if(v.dataset.p&&S.edit)return;v.textContent='';v.dataset.p='1';S.edit=1;var l=el('div','list');field(l,'Business name',d.business,'text','name');field(l,'Address',d.address,'text','address');field(l,'Opens',d.opens_at,'time','opens');field(l,'Closes',d.closes_at,'time','closes');v.appendChild(l);
+v.appendChild(el('div','cap','Customers can choose'));var o=el('div','list');toggle(o,'Delivery',d.delivery,'delivery');toggle(o,'Pickup',d.pickup,'pickup');v.appendChild(o);
+v.appendChild(el('div','cap','What the bot tells customers'));var n=el('div','list');var ta=el('textarea','fld');ta.id='f_info';ta.value=d.info||'';ta.placeholder='Opening times, delivery areas, payment on pickup...';var rw=el('div','row');rw.appendChild(ta);n.appendChild(rw);v.appendChild(n);
+v.appendChild(el('div','cap','Account'));var a=el('div','list');var p=el('div','row');p.appendChild(el('span','g','Owner phone'));p.appendChild(el('span','mut',d.phone));a.appendChild(p);v.appendChild(a);
+var sv=el('button','btn go','Save changes');sv.onclick=function(){sv.disabled=true;post('profile',{business_name:$('f_name').value,address:$('f_address').value,opens_at:$('f_opens').value,closes_at:$('f_closes').value,delivery:$('t_delivery').classList.contains('on'),pickup:$('t_pickup').classList.contains('on'),info:$('f_info').value},function(j){sv.disabled=false;if(j.ok){S.edit=0;load()}})};v.appendChild(sv)}
 function render(){['orders','menu','profile'].forEach(function(k){$('n_'+k).className=S.tab===k?'on':''});$('t').textContent=S.tab[0].toUpperCase()+S.tab.slice(1);if(!S.d)return;$('sw').className='sw'+(S.d.open?' on':'');$('s').textContent=(S.d.business||'')+' · '+(S.d.open?'Taking orders':'Orders paused')+' · '+S.d.updated;
 document.title=(S.d.counts.new?'('+S.d.counts.new+') ':'')+'Dashboard';if(S.tab==='orders')orders();else if(S.tab==='menu')menu();else profile()}
 function load(){if(S.busy)return;S.busy=true;api('orders').then(function(d){S.d=d;render()}).catch(function(){}).then(function(){S.busy=false})}
 function loadMenu(){api('menu').then(function(j){S.m=j.items;render()}).catch(function(){})}
-['orders','menu','profile'].forEach(function(k){$('n_'+k).onclick=function(){S.tab=k;if(k==='menu')loadMenu();render()}});
+['orders','menu','profile'].forEach(function(k){$('n_'+k).onclick=function(){S.tab=k;S.edit=0;$('v').dataset.p='';if(k==='menu')loadMenu();render()}});
 $('sw').onclick=function(){if(!S.d)return;S.d.open=!S.d.open;render();post('open',{open:S.d.open})};
 load();setInterval(function(){if(!document.hidden&&S.tab!=='menu')load()},8000);document.addEventListener('visibilitychange',function(){if(!document.hidden)load()});
 </script></body></html>`;

@@ -1543,6 +1543,22 @@ async updateOrderInvoiceUrl(orderId, invoiceUrl, clientId = null) {
    * Save the owner-written restaurant info (hours, delivery areas/fees,
    * payment, address) the bot may quote when customers ask (INFO command).
    */
+  /** Update a restaurant's profile fields. Caller whitelists/validates; throws on failure. */
+  async updateClientProfile(clientId, fields) {
+    if (!clientId || !fields || Object.keys(fields).length === 0) return null;
+    if (!isMock) {
+      const { data, error } = await supabase.from('clients').update(fields).eq('id', clientId).select().maybeSingle();
+      if (error) throw new Error(error.message);
+      return data || null;
+    }
+    const data = readMockDb();
+    const client = (data.clients || []).find(c => c.id === clientId);
+    if (!client) return null;
+    Object.assign(client, fields);
+    writeMockDb(data);
+    return client;
+  },
+
   async setClientInfoText(clientId, infoText) {
     if (!clientId) return null;
     const value = infoText ? String(infoText).slice(0, 600) : null;
