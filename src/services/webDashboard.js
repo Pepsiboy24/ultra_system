@@ -56,7 +56,7 @@ async function handle(request) {
     const link = await flows.verifyFlowToken(path.slice(3));
     if (!link) return html(EXPIRED, 401);
     const sess = await flows.signFlowToken({ clientId: link.clientId, phone: link.phone }, SESSION_MS);
-    return new Response(null, { status: 302, headers: { ...SEC_HEADERS, Location: '/d', 'Set-Cookie': `relay_sess=${sess}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}` } });
+    return new Response(null, { status: 302, headers: { ...SEC_HEADERS, Location: '/d', 'Set-Cookie': `relay_sess=${sess}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${SESSION_MS / 1000}` } });
   }
   if (request.method === 'GET' && path === '/d') {
     return (await session(request)) ? html(PAGE) : html(EXPIRED, 401);
