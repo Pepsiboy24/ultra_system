@@ -1559,6 +1559,57 @@ async updateOrderInvoiceUrl(orderId, invoiceUrl, clientId = null) {
     return client;
   },
 
+  // ---- Generic helpers for the self-serve onboarding tables (Supabase + mock) ----
+  async obInsert(table, rows) {
+    const arr = Array.isArray(rows) ? rows : [rows];
+    if (!arr.length) return [];
+    if (!isMock) {
+      const { data, error } = await supabase.from(table).insert(arr).select();
+      if (error) throw new Error(`${table}: ${error.message}`);
+      return data || [];
+    }
+    const d = readMockDb(); d[table] = d[table] || [];
+    const out = arr.map(r => ({ id: `${table.slice(0, 3)}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, created_at: new Date().toISOString(), ...r }));
+    d[table].push(...out); writeMockDb(d); return out;
+  },
+  async obFind(table, col, val) {
+    if (!isMock) {
+      const { data, error } = await supabase.from(table).select('*').eq(col, val).limit(1).maybeSingle();
+      if (error) throw new Error(`${table}: ${error.message}`);
+      return data || null;
+    }
+    return ((readMockDb()[table]) || []).find(r => r[col] === val) || null;
+  },
+  async obUpdate(table, col, val, fields) {
+    if (!isMock) {
+      const { error } = await supabase.from(table).update(fields).eq(col, val);
+      if (error) throw new Error(`${table}: ${error.message}`);
+      return true;
+    }
+    const d = readMockDb(); const r = (d[table] || []).find(x => x[col] === val);
+    if (r) { Object.assign(r, fields); writeMockDb(d); }
+    return !!r;
+  },
+  async obUpsert(table, row, key) {
+    if (!isMock) {
+      const { error } = await supabase.from(table).upsert([row], { onConflict: key });
+      if (error) throw new Error(`${table}: ${error.message}`);
+      return true;
+    }
+    const d = readMockDb(); d[table] = d[table] || [];
+    const i = d[table].findIndex(x => x[key] === row[key]);
+    if (i >= 0) d[table][i] = { ...d[table][i], ...row }; else d[table].push(row);
+    writeMockDb(d); return true;
+  },
+  async obCountSince(table, col, val, sinceIso) {
+    if (!isMock) {
+      const { count, error } = await supabase.from(table).select('*', { count: 'exact', head: true }).eq(col, val).gte('created_at', sinceIso);
+      if (error) throw new Error(`${table}: ${error.message}`);
+      return count || 0;
+    }
+    return ((readMockDb()[table]) || []).filter(r => r[col] === val && r.created_at >= sinceIso).length;
+  },
+
   async setClientInfoText(clientId, infoText) {
     if (!clientId) return null;
     const value = infoText ? String(infoText).slice(0, 600) : null;

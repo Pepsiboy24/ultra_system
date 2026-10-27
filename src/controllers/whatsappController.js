@@ -12,6 +12,7 @@ const aiService = require('../services/aiService');
 const orderService = require('../services/orderService');
 const restaurantService = require('../services/restaurantService');
 const whatsappService = require('../services/whatsappService');
+const onboardingService = require('../services/onboardingService');
 const db = require('../config/db');
 const cloudflareClient = require('../config/cloudflare');
 
@@ -115,7 +116,7 @@ router.post('/', async (req, res) => {
       return res.status(200).json({ success: true, status: 'rate_limited' });
     }
     const messageType = message.type;
-    const textBody = message.text?.body;
+    let textBody = message.text?.body;
     // Button replies (Confirm/Cancel/Delivery/Pickup) and shared location pins
     // arrive as their own message types — extracted so the restaurant flow can
     // honor them without disturbing the text-only B2B path below.
@@ -153,7 +154,17 @@ router.post('/', async (req, res) => {
     // every downstream branch (supplier reply, customer confirm, fresh order) is
     // scoped and can be disambiguated by it.
     const businessPhone = value?.metadata?.display_phone_number;
-    const client = businessPhone ? await db.getClientByPhone(businessPhone) : null;
+    // Shared Relay number: JOIN codes, restaurant links and owner/customer routing.
+    const hubNumber = String(process.env.RELAY_HUB_NUMBER || '').replace(/\D/g, '');
+    let client;
+    if (hubNumber && String(businessPhone || '').replace(/\D/g, '') === hubNumber) {
+      const hub = await onboardingService.routeHubMessage({ from, text: textBody });
+      if (hub.handled) return res.status(200).json({ success: true, status: hub.status });
+      client = hub.client;
+      if (hub.text) textBody = hub.text;
+    } else {
+      client = businessPhone ? await db.getClientByPhone(businessPhone) : null;
+    }
     const businessCategory = client ? client.business_category : undefined;
     console.log(`🏢 Business category: ${businessCategory || 'n/a (generic fallback)'} (business number: ${businessPhone || 'unspecified'}, resolved client: ${client?.business_name || 'none'})`);
 

@@ -952,7 +952,7 @@ footer{
 <a href="#who">Who it's for</a>
 <a href="#why">Why WhatsApp</a>
 </div>
-<a href="#signup" class="nav-cta">Get Early Access</a>
+<a href="/signup" class="nav-cta">Register your restaurant</a>
 </div>
 </nav>
 

@@ -11,6 +11,7 @@ const invoiceRoutes = require('./controllers/invoiceController');
 const paymentWebhookRoutes = require('./controllers/paymentWebhookController');
 const landingRoutes = require('./controllers/landingController');
 const leadRoutes = require('./controllers/leadController');
+const onboardingRoutes = require('./controllers/onboardingController');
 const db = require('./config/db');
 const cloudflareClient = require('./config/cloudflare');
 
@@ -36,6 +37,7 @@ app.use((req, res, next) => {
 // root '/' and '/privacy-policy' routes return the Worker-safe HTML even if
 // the old public/ dashboard happens to exist on disk.
 app.use('/', landingRoutes);
+app.use('/', onboardingRoutes);
 
 // Serve static files from the 'public' directory
 app.use(express.static('public'));
