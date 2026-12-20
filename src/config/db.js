@@ -204,6 +204,24 @@ const db = {
 
 
   /**
+   * Resolve the client that owns an Instagram professional account
+   * (clients.instagram_account_id). Used by the Instagram webhook.
+   */
+  async getClientByInstagramId(instagramAccountId) {
+    if (!instagramAccountId) return null;
+    const id = String(instagramAccountId);
+    if (!isMock) {
+      const { data, error } = await supabase.from('clients').select('*').eq('instagram_account_id', id).maybeSingle();
+      if (error) {
+        console.error('Error fetching client by instagram id from Supabase:', error);
+        return null;
+      }
+      return data || null;
+    }
+    return (readMockDb().clients || []).find(c => String(c.instagram_account_id || '') === id) || null;
+  },
+
+  /**
    * Fetch a client row by primary key. Used by the payment service to read a
    * tenant's settlement profile / Monnify sub-account code.
    */
@@ -639,6 +657,44 @@ async updateOrderInvoiceUrl(orderId, invoiceUrl, clientId = null) {
         .filter(o => o.client_id === clientId && o.customer_phone === customerPhone)
         .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0] || null;
     }
+  },
+
+  /**
+   * The customer's most recent real order at this restaurant (not rejected /
+   * cancelled / declined) with its items, for "Reorder last order".
+   * Returns { id, items: [{ product_id, quantity, name }] } or null. Never throws.
+   */
+  async getLastOrderForCustomer(clientId, customerPhone) {
+    if (!clientId || !customerPhone) return null;
+    const dead = ['rejected', 'cancelled', 'ops_declined', 'supplier_declined'];
+    if (!isMock) {
+      const { data: orders, error } = await supabase
+        .from('orders')
+        .select('id, status, created_at')
+        .eq('client_id', clientId)
+        .eq('customer_phone', customerPhone)
+        .order('created_at', { ascending: false })
+        .limit(5);
+      if (error) { console.error('Error fetching last order from Supabase:', error.message); return null; }
+      const order = (orders || []).find(o => !dead.includes(o.status));
+      if (!order) return null;
+      const { data: rows, error: itemsError } = await supabase
+        .from('order_items')
+        .select('product_id, quantity, products ( name )')
+        .eq('order_id', order.id);
+      if (itemsError) { console.error('Error fetching last order items from Supabase:', itemsError.message); return null; }
+      return { id: order.id, items: (rows || []).map(r => ({ product_id: r.product_id, quantity: r.quantity, name: r.products ? r.products.name : null })) };
+    }
+    const data = readMockDb();
+    const order = (data.orders || [])
+      .filter(o => o.client_id === clientId && o.customer_phone === customerPhone && !dead.includes(o.status))
+      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+    if (!order) return null;
+    const items = (data.order_items || []).filter(i => i.order_id === order.id).map(i => {
+      const prod = (data.products || []).find(p => p.id === i.product_id);
+      return { product_id: i.product_id, quantity: i.quantity, name: prod ? prod.name : null };
+    });
+    return { id: order.id, items };
   },
 
   /**
@@ -1695,6 +1751,107 @@ async updateOrderInvoiceUrl(orderId, invoiceUrl, clientId = null) {
       const data = readMockDb();
       return (data.orders || []).filter(o => o.client_id === clientId || !o.client_id).filter(isQueueAhead).length;
     }
+  },
+
+  /**
+   * Atomically-ish claim an inbound webhook message for processing.
+   * Existing WhatsApp rows remain compatible: migration 0010 backfills them as
+   * completed. Failed or abandoned Instagram claims can be retried.
+   * Returns false when another worker completed/owns a fresh claim.
+   */
+  async claimMessageProcessing(messageId, staleAfterMs = 5 * 60 * 1000) {
+    if (!messageId) return false;
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const staleBefore = new Date(now.getTime() - staleAfterMs).toISOString();
+
+    if (isMock) {
+      const data = readMockDb();
+      data.processed_messages = data.processed_messages || [];
+      const row = data.processed_messages.find(m => m.message_id === messageId);
+      if (row) {
+        if ((row.status || 'completed') === 'completed') return false;
+        const started = row.processing_started_at || row.processed_at || null;
+        if (row.status === 'processing' && started && started > staleBefore) return false;
+        row.status = 'processing';
+        row.processing_started_at = nowIso;
+        row.last_error = null;
+      } else {
+        data.processed_messages.push({ message_id: messageId, status: 'processing', processed_at: null, processing_started_at: nowIso, last_error: null });
+      }
+      writeMockDb(data);
+      return true;
+    }
+
+    const { error: insertError } = await supabase.from('processed_messages').insert({
+      message_id: messageId, status: 'processing', processed_at: null, processing_started_at: nowIso, last_error: null
+    });
+    if (!insertError) return true;
+    if (insertError.code !== '23505') throw new Error(`Could not claim webhook message: ${insertError.message}`);
+
+    const { data: existing, error: readError } = await supabase.from('processed_messages')
+      .select('status, processing_started_at').eq('message_id', messageId).maybeSingle();
+    if (readError) throw new Error(`Could not inspect webhook claim: ${readError.message}`);
+    if (!existing || existing.status === 'completed') return false;
+    const started = existing.processing_started_at;
+    if (existing.status === 'processing' && started && new Date(started).toISOString() > staleBefore) return false;
+
+    let update = supabase.from('processed_messages').update({
+      status: 'processing', processed_at: null, processing_started_at: nowIso, last_error: null
+    }).eq('message_id', messageId).eq('status', existing.status);
+    if (started) update = update.eq('processing_started_at', started);
+    else update = update.is('processing_started_at', null);
+    const { data: claimed, error: updateError } = await update.select('message_id');
+    if (updateError) throw new Error(`Could not reclaim webhook message: ${updateError.message}`);
+    return Array.isArray(claimed) && claimed.length === 1;
+  },
+
+  async completeMessageProcessing(messageId) {
+    if (!messageId) return;
+    const values = { status: 'completed', processed_at: new Date().toISOString(), processing_started_at: null, last_error: null };
+    if (isMock) {
+      const data = readMockDb();
+      const row = (data.processed_messages || []).find(m => m.message_id === messageId);
+      if (row) Object.assign(row, values);
+      writeMockDb(data);
+      return;
+    }
+    const { error } = await supabase.from('processed_messages').update(values).eq('message_id', messageId);
+    if (error) throw new Error(`Could not complete webhook message: ${error.message}`);
+  },
+
+  async failMessageProcessing(messageId, error) {
+    if (!messageId) return;
+    const values = { status: 'failed', processing_started_at: null, last_error: String(error && error.message || error || 'Unknown error').slice(0, 1000) };
+    if (isMock) {
+      const data = readMockDb();
+      const row = (data.processed_messages || []).find(m => m.message_id === messageId);
+      if (row) Object.assign(row, values);
+      writeMockDb(data);
+      return;
+    }
+    const { error: updateError } = await supabase.from('processed_messages').update(values).eq('message_id', messageId);
+    if (updateError) console.error(`❌ Could not release failed webhook claim ${messageId}: ${updateError.message}`);
+  },
+
+  /**
+   * Legacy WhatsApp webhook claim: preserve its existing insert-once behavior.
+   * Instagram uses the retryable claim/complete/fail lifecycle above.
+   */
+  async claimMessage(messageId) {
+    if (!messageId) return false;
+    if (isMock) {
+      const data = readMockDb();
+      data.processed_messages = data.processed_messages || [];
+      if (data.processed_messages.some(m => m.message_id === messageId)) return false;
+      data.processed_messages.push({ message_id: messageId, status: 'completed', processed_at: new Date().toISOString() });
+      writeMockDb(data);
+      return true;
+    }
+    const { error } = await supabase.from('processed_messages').insert({ message_id: messageId, status: 'completed' });
+    if (!error) return true;
+    if (error.code === '23505') return false;
+    throw new Error(`Could not claim WhatsApp message: ${error.message}`);
   },
 
   /**

@@ -10,7 +10,49 @@
 
 require('dotenv').config();
 
-const CF_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+// Keep mock/development matching behavior identical to the production safety net.
+const menuMatch = require('../utils/menuMatch');
+
+// Model is configurable so you can trade accuracy for speed without a redeploy
+// of code (e.g. CF_AI_MODEL=@cf/meta/llama-3.1-8b-instruct-fast).
+const CF_MODEL = process.env.CF_AI_MODEL || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+// Hard ceiling for one AI call; on timeout the caller's existing fallback runs.
+const AI_TIMEOUT_MS = Number(process.env.CF_AI_TIMEOUT_MS) || 9000;
+
+/**
+ * One Workers AI JSON-mode call with a timeout. Returns the parsed model output.
+ * Shared by all three AI entry points so model/timeout live in one place.
+ */
+async function runWorkersAI(prompt) {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${CF_MODEL}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
+  const started = Date.now();
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: prompt }],
+        response_format: { type: 'json_object' }
+      }),
+      signal: controller.signal
+    });
+    const data = await response.json();
+    if (!response.ok || data.success === false) {
+      throw new Error(`Cloudflare Workers AI error: ${JSON.stringify(data)}`);
+    }
+    // `response` may be an already-parsed object or a JSON string.
+    const raw = data.result.response;
+    return typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } finally {
+    clearTimeout(timer);
+    console.log(`⏱️ AI call (${CF_MODEL}) took ${Date.now() - started}ms`);
+  }
+}
 
 function cfConfigured() {
   const acct = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -237,49 +279,26 @@ function mockMenuTerms(message) {
  */
 function mockMenuParse(message, menuItems) {
   const menu = Array.isArray(menuItems) ? menuItems : [];
-  const namesOverlap = (catalogName, searchName) => {
-    const catalog = String(catalogName || '').toLowerCase();
-    const search = String(searchName || '').toLowerCase();
-    if (!catalog || !search) return false;
-    return catalog.includes(search) || search.includes(catalog);
-  };
-
-  const items = [];
-  for (const clause of mockMenuTerms(message)) {
-    const matches = menu.filter(m => namesOverlap(m.name, clause.term));
-    if (matches.length === 1) {
-      items.push({
-        term: clause.term,
-        outcome: 'matched',
-        product_id: matches[0].id,
-        quantity: clause.quantity,
-        modifiers: [],
-        candidates: [],
-        suggested_category: null
-      });
-    } else if (matches.length > 1) {
-      items.push({
-        term: clause.term,
-        outcome: 'ambiguous',
-        product_id: null,
-        quantity: clause.quantity,
-        modifiers: [],
-        candidates: matches.map(m => m.id),
-        suggested_category: null
-      });
-    } else {
-      items.push({
-        term: clause.term,
-        outcome: 'no_match',
-        product_id: null,
-        quantity: clause.quantity,
-        modifiers: [],
-        candidates: [],
-        suggested_category: null
-      });
+  const clauses = menuMatch.extractClauses(message);
+  const items = clauses.map(clause => {
+    const base = {
+      term: clause.term,
+      outcome: 'no_match',
+      quantity: clause.quantity,
+      modifiers: [],
+      product_id: null,
+      candidates: [],
+      suggested_category: null
+    };
+    const result = menuMatch.matchTerm(clause.term, menu);
+    if (result.outcome === 'matched') {
+      return { ...base, outcome: 'matched', product_id: result.product.id };
     }
-  }
-
+    if (result.outcome === 'ambiguous') {
+      return { ...base, outcome: 'ambiguous', candidates: result.candidates.map(item => item.id) };
+    }
+    return base;
+  });
   return { items };
 }
 
@@ -355,32 +374,7 @@ const cloudflareClient = {
     if (!isMock) {
       try {
         const prompt = buildPrompt ? buildPrompt(message) : buildGenericPrompt(message);
-
-        const url = `https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${CF_MODEL}`;
-
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            messages: [{ role: 'user', content: prompt }],
-            response_format: { type: 'json_object' }
-          })
-        });
-
-        const data = await response.json();
-
-        if (!response.ok || data.success === false) {
-          throw new Error(`Cloudflare Workers AI error: ${JSON.stringify(data)}`);
-        }
-
-        // Workers AI returns { result: { response: ... }, success, errors, messages }
-        // In JSON mode, `response` may come back as an already-parsed object,
-        // OR as a JSON string, depending on model/version — handle both safely.
-        const raw = data.result.response;
-        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        const parsed = await runWorkersAI(prompt);
         return parsed;
       } catch (error) {
         console.error('❌ Live Cloudflare Workers AI parsing failed, falling back to heuristics:', error);
@@ -414,29 +408,7 @@ const cloudflareClient = {
         const prompt = buildPrompt
           ? buildPrompt(message)
           : require('./prompts/restaurantPrompts').buildMenuPrompt(menuItems, message);
-
-        const url = `https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${CF_MODEL}`;
-
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            messages: [{ role: 'user', content: prompt }],
-            response_format: { type: 'json_object' }
-          })
-        });
-
-        const data = await response.json();
-
-        if (!response.ok || data.success === false) {
-          throw new Error(`Cloudflare Workers AI error: ${JSON.stringify(data)}`);
-        }
-
-        const raw = data.result.response;
-        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        const parsed = await runWorkersAI(prompt);
         return {
           items: Array.isArray(parsed.items) ? parsed.items : []
         };
@@ -458,24 +430,7 @@ const cloudflareClient = {
     if (!isMock) {
       try {
         const prompt = require('./prompts/restaurantPrompts').buildQAPrompt(context, message);
-        const url = `https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${CF_MODEL}`;
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            messages: [{ role: 'user', content: prompt }],
-            response_format: { type: 'json_object' }
-          })
-        });
-        const data = await response.json();
-        if (!response.ok || data.success === false) {
-          throw new Error(`Cloudflare Workers AI error: ${JSON.stringify(data)}`);
-        }
-        const raw = data.result.response;
-        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        const parsed = await runWorkersAI(prompt);
         const ok = parsed && parsed.is_question === true && typeof parsed.answer === 'string' && parsed.answer.trim() !== '';
         return ok ? { is_question: true, answer: parsed.answer.trim().slice(0, 600) } : { is_question: false, answer: null };
       } catch (error) {

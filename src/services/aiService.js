@@ -6,6 +6,7 @@
  */
 
 const cloudflareClient = require('../config/cloudflare');
+const menuMatch = require('../utils/menuMatch');
 
 // Category-specific prompt builders. Each module mirrors the generic prompt
 // shape (CATEGORY + buildPrompt(message)). Missing/unrecognized categories
@@ -161,8 +162,22 @@ async function parseRestaurantMenuOrder(message, menuItems) {
   if (!message || typeof message !== 'string') {
     throw new Error('Invalid message input. Expected a non-empty string.');
   }
-  const parsed = await cloudflareClient.parseOrderWithMenu(message, menuItems);
-  return normalizeMenuTerms(parsed, menuItems);
+  const startedAt = Date.now();
+  const rawParsed = await cloudflareClient.parseOrderWithMenu(message, menuItems);
+  const normalized = normalizeMenuTerms(rawParsed, menuItems);
+  // Safety net for typos / spacing / filler the AI missed (never guesses silently).
+  const rescued = menuMatch.rescue(normalized, message, menuItems);
+  if (process.env.ORDER_DEBUG_LOGS === 'true') {
+    console.log('🔎 ORDER_PARSE_DIAGNOSTICS', JSON.stringify({
+      duration_ms: Date.now() - startedAt,
+      menu_count: Array.isArray(menuItems) ? menuItems.length : 0,
+      raw_parser_items: rawParsed && Array.isArray(rawParsed.items) ? rawParsed.items : [],
+      normalized_items: normalized.items,
+      final_items: rescued.items,
+      fuzzy_candidates: menuMatch.diagnose(message, menuItems)
+    }));
+  }
+  return rescued;
 }
 
 /**

@@ -311,6 +311,73 @@ function chooseFulfillment(client) {
 }
 
 /**
+ * Send the order summary with its buttons. When the restaurant offers BOTH
+ * pickup and delivery, one message does confirm + choice (Confirm Pickup /
+ * Confirm Delivery / Cancel). Add-ons inherit pickup/delivery from the order
+ * they join, so they keep the plain Confirm/Cancel pair.
+ */
+async function sendOrderPrompt(client, pending, from, body) {
+  const offers = chooseFulfillment(client);
+  const merged = !(pending && pending.addon_to) && offers.includes('delivery') && offers.includes('pickup');
+  return whatsappService.sendConfirmCancelPrompt(from, body, merged ? { offers_delivery: true, offers_pickup: true } : null);
+}
+
+/** Confirm tapped together with a pickup/delivery choice (3-button prompt or typed). */
+async function confirmWithChoice({ from, client, pending, choice }) {
+  if (pending.addon_to || !chooseFulfillment(client).includes(choice)) {
+    return advanceAfterConfirm(from, client, pending);
+  }
+  console.log(`✅🛵 ${from} confirmed and chose ${choice.toUpperCase()} in one step.`);
+  pending.fulfillment = choice;
+  return proceedAfterFulfillmentChoice({ from, client, pending });
+}
+
+/**
+ * React to the customer's own message instead of sending a text reply.
+ * Reactions are free and do not count toward Meta's 1,000 free messages.
+ * Returns true when the reaction was sent.
+ */
+async function reactTo(from, messageId, emoji) {
+  if (!messageId) return false;
+  try {
+    const r = await whatsappService.sendReaction(from, messageId, emoji);
+    return !!(r && r.success === true);
+  } catch (e) {
+    return false;
+  }
+}
+
+const THANKS_RE = /^\s*(ok(ay)?[\s,]+)?(thanks?|thank\s*you|thank\s*u|thanks?\s*a\s*lot|thank\s*you\s*(so|very)\s*much|many\s*thanks|thx|tnx|tank\s*you|noted|great[\s,]+thanks?|god\s*bless)(\s+(a\s*lot|so\s*much|very\s*much))?\s*[.!]*\s*(🙏|👍|❤️?|😊|🙌)*\s*$|^\s*(🙏|👍|❤️?|🙌)+\s*$/i;
+const REORDER_RE = /^\s*(re-?order|order\s+again|same\s+again|same\s+as\s+(last\s+time|before)|(the\s+)?usual|repeat\s+(my\s+)?(last\s+)?order)\s*[.!]*\s*$/i;
+
+// ---- Free-form kitchen tickets (window-aware) ------------------------------
+// A staff phone that messaged us in the last ~22h has an open 24h window, so a
+// normal interactive ticket (with a Mark ready button) is sent instead of a
+// paid template. Needs migration 0008; without it everything falls back to the
+// template exactly as before.
+const TICKET_WINDOW_MS = (Number(process.env.TICKET_WINDOW_HOURS) || 22) * 60 * 60 * 1000;
+const FREEFORM_TICKETS = String(process.env.TICKET_FREEFORM || 'true').toLowerCase() !== 'false';
+
+async function recordStaffInbound(phone) {
+  try {
+    await db.obUpsert('contact_windows', { phone: cleanPhone(phone), last_inbound_at: new Date().toISOString() }, 'phone');
+  } catch (e) {
+    console.warn(`⚠️ contact_windows write failed (migration 0008 not run?): ${e.message}`);
+  }
+}
+
+async function isTicketWindowOpen(phone) {
+  if (!FREEFORM_TICKETS) return false;
+  try {
+    const row = await db.obFind('contact_windows', 'phone', cleanPhone(phone));
+    if (!row || !row.last_inbound_at) return false;
+    return Date.now() - new Date(row.last_inbound_at).getTime() < TICKET_WINDOW_MS;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
  * Compute the queue-aware prep estimate for a restaurant order:
  * base prep time + 10 minutes per order already ahead in the queue. Rounded
  * to the nearest 5 minutes and presented as a range.
@@ -717,6 +784,29 @@ async function notifyKitchen(client, pending, order, etaRange) {
 
   for (const phone of targets) {
     try {
+      // Staff phone messaged us in the last ~22h -> its 24h window is open, so send the
+      // ticket as a normal interactive message with a Mark ready button (free, no template
+      // charge). If Meta later reports 131047 for it, retryTicketAsTemplate re-sends it.
+      if (await isTicketWindowOpen(phone)) {
+        const ff = await whatsappService.sendInteractiveButtons(
+          phone, ticketText.slice(0, 1000), [{ id: `READY:${shortId}`, title: 'Mark ready' }]
+        );
+        if (ff && ff.success === true) {
+          const wamid = ff.data && ff.data.messages && ff.data.messages[0] && ff.data.messages[0].id;
+          if (wamid) {
+            try {
+              await db.obInsert('ticket_sends', {
+                message_id: wamid, phone: cleanPhone(phone), short_id: shortId, client_id: client.id,
+                v2_params: v2Params,
+                old_params: [shortId, itemsLine, `${formatNaira(order.total_amount)}`, typeLine]
+              });
+            } catch (e) { console.warn(`⚠️ ticket_sends write failed (migration 0008 not run?): ${e.message}`); }
+          }
+          return { ok: true, via: `freeform:${phone}` };
+        }
+        console.warn(`⚠️ free-form ticket to ${phone} failed — falling back to the template.`);
+      }
+
       // Template FIRST when configured. A free-form text to someone outside
       // the 24h window is ACCEPTED by the API and only fails later (status
       // webhook, error 131047) — we can't see that here, so text can't be
@@ -744,6 +834,29 @@ async function notifyKitchen(client, pending, order, etaRange) {
     }
   }
   return { ok: false, via: 'all_routes_failed' };
+}
+
+/**
+ * A free-form ticket was accepted but Meta later reported 131047 (24h window had
+ * closed). Re-send the same ticket as a template, once. Returns { retried, ok }.
+ */
+async function retryTicketAsTemplate({ messageId }) {
+  let row = null;
+  try { row = await db.obFind('ticket_sends', 'message_id', messageId); } catch (e) { return { retried: false }; }
+  if (!row || row.retried_at) return { retried: false };
+  try { await db.obUpdate('ticket_sends', 'message_id', messageId, { retried_at: new Date().toISOString() }); } catch (e) { /* keep going */ }
+  const v2Name = process.env.KITCHEN_TICKET_TEMPLATE_V2;
+  const oldName = process.env.KITCHEN_TICKET_TEMPLATE;
+  let r = null;
+  if (v2Name && row.v2_params) {
+    r = await whatsappService.sendTemplateMessage(row.phone, v2Name, process.env.KITCHEN_TICKET_TEMPLATE_V2_LANG || 'en', row.v2_params, [`READY:${row.short_id}`]);
+  }
+  if ((!r || r.success !== true) && oldName && row.old_params) {
+    r = await whatsappService.sendTemplateMessage(row.phone, oldName, process.env.KITCHEN_TICKET_TEMPLATE_LANG || 'en', row.old_params);
+  }
+  const ok = !!(r && r.success === true);
+  console.log(`🔁 Ticket ${row.short_id} re-sent as a template to ${row.phone} after 131047: ${ok ? 'ok' : 'FAILED'}`);
+  return { retried: true, ok };
 }
 
 /**
@@ -905,7 +1018,7 @@ async function finalizeRestaurantOrder(customerPhone, client, pending) {
     });
 
     // Remember the name for next time (best-effort; never blocks the order).
-    if (pending.customer_name) {
+    if (pending.customer_name && !pending.name_from_profile) {
       try { await db.saveCustomerName(clientId, customerPhone, pending.customer_name); }
       catch (nameErr) { console.error(`⚠️ saveCustomerName failed: ${nameErr.message}`); }
     }
@@ -1237,7 +1350,7 @@ async function handleCancelConfirmedOrder({ from, client }) {
  * @param {Object|null} [params.location] - { latitude, longitude, name?, address? }
  * @returns {Promise<{ handled: true, status: string, reply?: string, detail?: string }>}
  */
-async function handleRestaurantMessage({ from, client, conversation, messageType, text, buttonReply, location, profileName }) {
+async function handleRestaurantMessage({ from, client, conversation, messageType, text, buttonReply, location, profileName, messageId }) {
   const clientId = client.id;
   conversation = conversation || { state: 'idle', pending_order_data: null };
   let state = conversation.state || 'idle';
@@ -1246,6 +1359,10 @@ async function handleRestaurantMessage({ from, client, conversation, messageType
 
   // A 👍 reaction to one of our messages is not a message — never answer it.
   if (messageType === 'reaction') return { handled: true, status: 'ignored_reaction' };
+
+  // A message from the restaurant's own phone opens its 24h window: remember when,
+  // so the kitchen ticket can go out as a normal (free) message instead of a template.
+  if (isRestaurantStaffSender(from, client)) await recordStaffInbound(from);
 
   // "Mark ready" tapped on a kitchen ticket (template quick-reply, payload READY:<short>).
   // Handled before any customer logic, and only for the restaurant's own phones.
@@ -1292,6 +1409,12 @@ async function handleRestaurantMessage({ from, client, conversation, messageType
     return { handled: true, status: 'merchant_menu', detail: 'merchant_command' };
   }
 
+  // --- Thanks / "noted" / 🙏 after an order: a free reaction, not a reply.
+  if (state === 'idle' && messageId && THANKS_RE.test(trimmedText)) {
+    await reactTo(from, messageId, '🙏');
+    return { handled: true, status: 'thanks_reacted' };
+  }
+
   // --- "Cancel my order" after confirmation (conversation is idle by then).
   //     Allowed even when the restaurant is closed.
   if (state === 'idle' && POST_CANCEL_RE.test(trimmedText)) {
@@ -1336,14 +1459,14 @@ async function handleRestaurantMessage({ from, client, conversation, messageType
       return handleAwaitingLandmark({ from, client, messageType, trimmedText, location, pending });
 
     case STATE_RESOLVING_ITEMS:
-      return handleResolvingItems({ from, client, messageType, trimmedText, buttonReply, pending });
+      return handleResolvingItems({ from, client, messageType, trimmedText, buttonReply, pending, messageId });
 
     case STATE_AWAITING_NAME:
-      return handleAwaitingName({ from, client, messageType, trimmedText, buttonReply, pending });
+      return handleAwaitingName({ from, client, messageType, trimmedText, buttonReply, pending, messageId });
 
     // idle (or unknown state): fresh order.
     default:
-      return handleFreshOrder({ from, client, messageType, trimmedText });
+      return handleFreshOrder({ from, client, messageType, trimmedText, buttonReply, messageId });
   }
 }
 
@@ -1373,8 +1496,13 @@ const ADDON_KEYWORD_RE = /\b(add|adding|include|also|extra|another|plus|one more
  * customer to resolve any ambiguous/no_match terms (r_resolving_items — Bug 1
  * + Bug 3) OR, when everything matched, hold for confirmation with buttons.
  */
-async function handleFreshOrder({ from, client, messageType, trimmedText }) {
+async function handleFreshOrder({ from, client, messageType, trimmedText, buttonReply, messageId }) {
   const clientId = client.id;
+
+  // "Reorder last order" button (sent with the greeting) or typed "same again".
+  if ((buttonReply && buttonReply.id === 'reorder') || (trimmedText && REORDER_RE.test(trimmedText))) {
+    return startReorder({ from, client });
+  }
 
   // A bare button/location tap with no text/state is not an order.
   if (messageType === 'interactive' || messageType === 'location') {
@@ -1409,6 +1537,20 @@ async function handleFreshOrder({ from, client, messageType, trimmedText }) {
     let savedName = null;
     try { savedName = await db.getCustomerName(client.id, from); } catch (e) { /* greet without a name */ }
     const reply = buildWelcome({ businessName: client.business_name, customerName: savedName, text: trimmedText });
+
+    // Repeat customer: the same greeting message carries a one-tap "Reorder last order"
+    // button (no extra message). Falls back to the plain greeting on any problem.
+    let last = null;
+    try { last = await db.getLastOrderForCustomer(client.id, from); } catch (e) { last = null; }
+    if (last && last.items && last.items.length) {
+      const summary = last.items.slice(0, 6).map(i => `${i.quantity}x ${i.name}`).join(', ').slice(0, 300);
+      const sent = await whatsappService.sendInteractiveButtons(
+        from,
+        `${reply}\n\n🔁 Last time: ${summary}`,
+        [{ id: 'reorder', title: 'Reorder last order' }]
+      );
+      if (sent && sent.success === true) return { handled: true, status: 'welcome_reorder', reply };
+    }
     await whatsappService.sendTextMessage(from, reply);
     return { handled: true, status: 'welcome', reply };
   }
@@ -1483,8 +1625,55 @@ async function handleFreshOrder({ from, client, messageType, trimmedText }) {
   }
 
   await db.setConversationState(from, STATE_AWAITING_CONFIRM, pending);
-  await whatsappService.sendConfirmCancelPrompt(from, whatsappService.buildRestaurantConfirmBody(pending));
+  await sendOrderPrompt(client, pending, from, whatsappService.buildRestaurantConfirmBody(pending));
   return { handled: true, status: 'awaiting_confirm', detail: pending.total_amount.toFixed(2) };
+}
+
+/**
+ * "Reorder last order": rebuild the customer's previous order from TODAY'S
+ * menu (so changed prices and sold-out items are handled), then go straight to
+ * the normal confirm step.
+ */
+async function startReorder({ from, client }) {
+  let last = null;
+  try { last = await db.getLastOrderForCustomer(client.id, from); } catch (e) { last = null; }
+  if (!last || !last.items || last.items.length === 0) {
+    const reply = `I don't see an earlier order from you yet. Tell me what you'd like (e.g. "2 jollof rice, 1 chicken") or type MENU.`;
+    await whatsappService.sendTextMessage(from, reply);
+    return { handled: true, status: 'reorder_none', reply };
+  }
+  const menu = await db.getClientMenu(client.id);
+  const dropped = [];
+  const merged = [];
+  for (const li of last.items) {
+    const prod = (menu || []).find(m => m.id === li.product_id && m.is_available !== false);
+    if (!prod) { dropped.push(li.name || 'an item'); continue; }
+    const existing = merged.find(x => x.product_id === prod.id);
+    const qty = Math.min(li.quantity, MAX_QTY_PER_ITEM);
+    if (existing) { existing.quantity += qty; existing.item_total = parseFloat((existing.unit_price * existing.quantity).toFixed(2)); }
+    else merged.push(canonicalItemFromProduct(prod, qty, []));
+  }
+  if (merged.length === 0) {
+    const reply = `Sorry, none of the items from your last order are available right now. Type MENU to see what's available.`;
+    await whatsappService.sendTextMessage(from, reply);
+    return { handled: true, status: 'reorder_unavailable', reply };
+  }
+  const pending = {
+    client_id: client.id,
+    business_name: client.business_name || null,
+    ops_contact_phone: client.operations_contact_phone || null,
+    items: merged,
+    total_amount: recomputeTotal(merged),
+    unresolved: [],
+    resolving_index: 0,
+    fulfillment: null,
+    delivery_location: null,
+    location_pin: null
+  };
+  await db.setConversationState(from, STATE_AWAITING_CONFIRM, pending);
+  const note = dropped.length ? `Heads up: ${dropped.join(', ')} isn't available right now, so I left it out.\n\n` : '';
+  await sendOrderPrompt(client, pending, from, `${note}🔁 Same as last time:\n\n${whatsappService.buildRestaurantConfirmBody(pending).replace(/^📋 Please confirm your order:\n\n/, '')}`);
+  return { handled: true, status: 'reorder_started', detail: pending.total_amount.toFixed(2) };
 }
 
 /**
@@ -1554,7 +1743,7 @@ async function askNextOrComplete(from, client, menu, pending) {
     location_pin: pending.location_pin || null
   };
   await db.setConversationState(from, STATE_AWAITING_CONFIRM, confirmPending);
-  await whatsappService.sendConfirmCancelPrompt(from, whatsappService.buildRestaurantConfirmBody(confirmPending));
+  await sendOrderPrompt(client, confirmPending, from, whatsappService.buildRestaurantConfirmBody(confirmPending));
   return { handled: true, status: 'resolved_merged', detail: confirmPending.total_amount.toFixed(2) };
 }
 
@@ -1572,13 +1761,13 @@ function distinctWord(name, others) {
  * recomputed from catalogue unit prices already held in the order — the
  * customer's words never set a price.
  */
-async function applyOrderEdit({ from, pending, edit }) {
+async function applyOrderEdit({ from, client, pending, edit }) {
   const items = (pending.items || []).map(i => ({ ...i }));
   const body = () => whatsappService.buildRestaurantConfirmBody(pending);
 
   if (edit.kind === 'notfound') {
     await db.setConversationState(from, STATE_AWAITING_CONFIRM, pending);
-    await whatsappService.sendConfirmCancelPrompt(from, `🤔 I don't see "${edit.target}" in your order.\n\n${body()}`);
+    await sendOrderPrompt(client, pending, from, `🤔 I don't see "${edit.target}" in your order.\n\n${body()}`);
     return { handled: true, status: 'order_edit_not_found' };
   }
 
@@ -1629,7 +1818,7 @@ async function applyOrderEdit({ from, pending, edit }) {
   pending.items = items;
   pending.total_amount = recomputeTotal(items);
   await db.setConversationState(from, STATE_AWAITING_CONFIRM, pending);
-  await whatsappService.sendConfirmCancelPrompt(from, `✅ ${note}\n\n${whatsappService.buildRestaurantConfirmBody(pending)}`);
+  await sendOrderPrompt(client, pending, from, `✅ ${note}\n\n${whatsappService.buildRestaurantConfirmBody(pending)}`);
   return { handled: true, status: 'order_edited', detail: edit.kind };
 }
 
@@ -1647,18 +1836,28 @@ async function applyOrderEdit({ from, pending, edit }) {
  */
 async function handleAwaitingConfirm({ from, client, messageType, trimmedText, buttonReply, pending }) {
   if (buttonReply && buttonReply.id === 'confirm') return advanceAfterConfirm(from, client, pending);
+  if (buttonReply && buttonReply.id === 'confirm_pickup') return confirmWithChoice({ from, client, pending, choice: 'pickup' });
+  if (buttonReply && buttonReply.id === 'confirm_delivery') return confirmWithChoice({ from, client, pending, choice: 'delivery' });
   if (buttonReply && buttonReply.id === 'cancel') return cancelRestaurantOrder(from, client);
 
   const intent = classifyConfirmReply(trimmedText);
   if (intent === 'yes') return advanceAfterConfirm(from, client, pending);
   if (intent === 'no') return cancelRestaurantOrder(from, client);
 
+  // Typed "pickup" / "delivery" (short) at the confirm step = confirm + that choice.
+  if (trimmedText && trimmedText.split(/\s+/).length <= 4 && !pending.addon_to) {
+    const typedChoice = detectFulfillmentChoice(trimmedText);
+    if (typedChoice && chooseFulfillment(client).includes(typedChoice)) {
+      return confirmWithChoice({ from, client, pending, choice: typedChoice });
+    }
+  }
+
   // Order edits ("remove the chicken", "make it 3", "add one more") are matched
   // deterministically against the items already held — BEFORE any AI parsing,
   // which would otherwise read "remove the chicken" as a request to add chicken.
   if (trimmedText) {
     const edit = parseOrderEdit(trimmedText, pending.items || []);
-    if (edit) return applyOrderEdit({ from, pending, edit });
+    if (edit) return applyOrderEdit({ from, client, pending, edit });
   }
 
   // A real message at confirm stage that isn't a confirmation: treat mentions
@@ -1667,7 +1866,7 @@ async function handleAwaitingConfirm({ from, client, messageType, trimmedText, b
   if (trimmedText) {
     const menu = await db.getClientMenu(client.id);
     if (isMenuRequest(trimmedText) && await tryAnswerQuestion(from, client, trimmedText, menu)) {
-      await whatsappService.sendConfirmCancelPrompt(from, whatsappService.buildRestaurantConfirmBody(pending));
+      await sendOrderPrompt(client, pending, from, whatsappService.buildRestaurantConfirmBody(pending));
       return { handled: true, status: 'answered_question_at_confirm' };
     }
     let parsed;
@@ -1693,7 +1892,7 @@ async function handleAwaitingConfirm({ from, client, messageType, trimmedText, b
           // Clean modification merged outright — re-show the full updated
           // summary with Confirm/Cancel buttons.
           await db.setConversationState(from, STATE_AWAITING_CONFIRM, pending);
-          await whatsappService.sendConfirmCancelPrompt(from, whatsappService.buildRestaurantConfirmBody(pending));
+          await sendOrderPrompt(client, pending, from, whatsappService.buildRestaurantConfirmBody(pending));
         }
         return { handled: true, status: 'modification_resolving' };
       }
@@ -1704,7 +1903,7 @@ async function handleAwaitingConfirm({ from, client, messageType, trimmedText, b
     const qaMenu = await db.getClientMenu(client.id);
     if (await tryAnswerQuestion(from, client, trimmedText, qaMenu)) {
       // Answered; order stays pending — nudge them back to Confirm/Cancel.
-      await whatsappService.sendConfirmCancelPrompt(from, whatsappService.buildRestaurantConfirmBody(pending));
+      await sendOrderPrompt(client, pending, from, whatsappService.buildRestaurantConfirmBody(pending));
       return { handled: true, status: 'answered_question_at_confirm' };
     }
   }
@@ -1722,7 +1921,7 @@ async function handleAwaitingConfirm({ from, client, messageType, trimmedText, b
  * ambiguous/no_match terms queue behind the current question. Everything
  * resolves → full updated summary + Confirm/Cancel (never a fresh order).
  */
-async function handleResolvingItems({ from, client, messageType, trimmedText, buttonReply, pending }) {
+async function handleResolvingItems({ from, client, messageType, trimmedText, buttonReply, pending, messageId }) {
   const clientId = client.id;
   const menu = await db.getClientMenu(clientId);
   const index = pending.resolving_index || 0;
@@ -1828,13 +2027,19 @@ async function handleResolvingItems({ from, client, messageType, trimmedText, bu
   // Acknowledge merges briefly, then keep asking until everything is resolved.
   if ((pending.unresolved || []).filter(Boolean).length > 0) {
     if (additions.length) {
-      await whatsappService.sendTextMessage(from, whatsappService.buildResolveProgressMessage({ addedItems: additions }));
+      // A ✅ reaction replaces the "Got it! Added to your order" text (free, no extra message).
+      if (!(await reactTo(from, messageId, '✅'))) {
+        await whatsappService.sendTextMessage(from, whatsappService.buildResolveProgressMessage({ addedItems: additions }));
+      }
     }
     return askNextOrComplete(from, client, menu, pending);
   }
 
   if (additions.length) {
-    await whatsappService.sendTextMessage(from, whatsappService.buildFreshResolveMessage({ items: pending.items }));
+    // The full updated summary follows right away (Confirm prompt), so a ✅ reaction is enough here.
+    if (!(await reactTo(from, messageId, '✅'))) {
+      await whatsappService.sendTextMessage(from, whatsappService.buildFreshResolveMessage({ items: pending.items }));
+    }
   }
   return askNextOrComplete(from, client, menu, pending);
 }
@@ -1898,6 +2103,8 @@ async function handleAwaitingFulfillment({ from, client, messageType, trimmedTex
 
   if (buttonReply && (buttonReply.id === 'delivery' || buttonReply.id === 'pickup')) {
     choice = buttonReply.id;
+  } else if (buttonReply && (buttonReply.id === 'confirm_delivery' || buttonReply.id === 'confirm_pickup')) {
+    choice = buttonReply.id === 'confirm_delivery' ? 'delivery' : 'pickup';
   } else if (trimmedText) {
     choice = detectFulfillmentChoice(trimmedText);
   }
@@ -1922,7 +2129,7 @@ async function handleAwaitingFulfillment({ from, client, messageType, trimmedTex
       if (!isMenuRequest(trimmedText) && !trimmedText.includes('?')) {
         // 1) Deterministic edits (utils/orderEdits).
         const edit = parseOrderEdit(trimmedText, pending.items || []);
-        if (edit) return applyOrderEdit({ from, pending, edit });
+        if (edit) return applyOrderEdit({ from, client, pending, edit });
 
         // 2) Menu items mentioned: ADD them to what is already held.
         let parsedAtStep = null;
@@ -1943,8 +2150,8 @@ async function handleAwaitingFulfillment({ from, client, messageType, trimmedTex
           } else {
             const added = itemsDelta(before, planned.items).map(a => `${a.quantity}× ${a.product_name}`).join(', ');
             await db.setConversationState(from, STATE_AWAITING_CONFIRM, pending);
-            await whatsappService.sendConfirmCancelPrompt(
-              from,
+            await sendOrderPrompt(
+              client, pending, from,
               `✅ ${added ? `Added ${added}.` : 'Updated your order.'}\n\n${whatsappService.buildRestaurantConfirmBody(pending)}`
             );
           }
@@ -2170,20 +2377,27 @@ async function proceedToNameOrFinalize(from, client, pending) {
     return finalizeRestaurantOrder(from, client, pending);
   }
 
+  // New customer: use the WhatsApp profile name (it arrives free with every
+  // message) instead of asking. No usable profile name -> the order simply goes
+  // through without a name (the ticket shows "Not given"); "change name" still works.
   const cleaned = sanitizeName(pending.profile_name);
-  const candidate = isPlausibleName(cleaned) ? cleaned : null;
-  pending.name_candidate = candidate;
-  await db.setConversationState(from, STATE_AWAITING_NAME, pending);
-  console.log(`👤 rest: asking ${from} for a name (suggestion: ${candidate || 'none'}).`);
-  await whatsappService.sendNamePrompt(from, candidate);
-  return { handled: true, status: 'awaiting_name' };
+  let menuForNameCheck = [];
+  try { menuForNameCheck = await db.getClientMenu(client.id); } catch (e) { /* skip dish check */ }
+  if (isPlausibleName(cleaned) && !looksLikeNotAName(cleaned, menuForNameCheck)) {
+    pending.customer_name = cleaned;
+    pending.name_from_profile = true; // not saved: the profile name is re-read each time
+    console.log(`👤 rest: ${from} → profile name "${cleaned}" (no name prompt).`);
+  } else {
+    console.log(`👤 rest: ${from} has no usable profile name — continuing without a name.`);
+  }
+  return finalizeRestaurantOrder(from, client, pending);
 }
 
 /**
  * Name step. Accepts the Yes/Change buttons, "yes"/"no" text, or a typed
  * name. In name_only mode ("change name" command) it just saves the name.
  */
-async function handleAwaitingName({ from, client, messageType, trimmedText, buttonReply, pending }) {
+async function handleAwaitingName({ from, client, messageType, trimmedText, buttonReply, pending, messageId }) {
   const candidate = pending.name_candidate || null;
   const askAgain = async (prefix) => {
     if (candidate) {
@@ -2247,7 +2461,9 @@ async function handleAwaitingName({ from, client, messageType, trimmedText, butt
   if (pending.name_only) {
     await db.saveCustomerName(client.id, from, name);
     await db.clearConversationState(from);
-    await whatsappService.sendTextMessage(from, `Done ✅ I'll use *${name}* for your orders.`);
+    if (!(await reactTo(from, messageId, '✅'))) {
+      await whatsappService.sendTextMessage(from, `Done ✅ I'll use *${name}* for your orders.`);
+    }
     return { handled: true, status: 'name_changed' };
   }
 
@@ -2262,6 +2478,7 @@ module.exports = {
   markOrderReady,
   cancelOrderByRestaurant,
   alertDeliveryFailure,
+  retryTicketAsTemplate,
   processMerchantCommand,
   isRestaurantOpsSender,
   chooseFulfillment,

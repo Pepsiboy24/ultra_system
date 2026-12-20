@@ -7,6 +7,7 @@ const { formatNaira } = require('../utils/money');
  */
 
 const GRAPH_API_VERSION = 'v25.0';
+const instagramService = require('./instagramService');
 
 /**
  * Send a plain text WhatsApp message.
@@ -15,6 +16,7 @@ const GRAPH_API_VERSION = 'v25.0';
  * @returns {Promise<Object>} - Parsed JSON response from the Graph API
  */
 async function sendTextMessage(to, body) {
+  if (instagramService.isInstagramId(to)) return instagramService.sendText(to, body);
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
 
@@ -63,6 +65,7 @@ async function sendTextMessage(to, body) {
  * {{2}}... in order. Never throws.
  */
 async function sendTemplateMessage(to, templateName, languageCode, bodyParams = [], quickReplyPayloads = []) {
+  if (instagramService.isInstagramId(to)) return { success: false, error: 'templates_not_supported_on_instagram' };
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
   if (!phoneNumberId || !accessToken) {
@@ -444,6 +447,47 @@ function buildOrderProgressMessage({ orderId }) {
 }
 
 /**
+ * React to one of the customer's messages with an emoji. Reactions are never
+ * billed by Meta and do not count toward the free 1,000 messages. Needs the
+ * customer's message id and an open 24h window (always true right after they
+ * wrote to us). Never throws; a failed reaction is only logged.
+ */
+async function sendReaction(to, messageId, emoji = '✅') {
+  if (instagramService.isInstagramId(to)) return { success: true, skipped: 'reactions_not_supported_on_instagram' };
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  if (!to || !messageId) return { success: false, error: 'missing_message_id' };
+  if (!phoneNumberId || !accessToken) {
+    console.error('❌ WhatsApp Send Error: Missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN in .env');
+    return { success: false, error: 'missing_credentials' };
+  }
+  const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}/messages`;
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to,
+        type: 'reaction',
+        reaction: { message_id: messageId, emoji }
+      })
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      console.error('❌ WhatsApp Reaction Failed:', JSON.stringify(data));
+      return { success: false, error: data };
+    }
+    console.log(`📤 WhatsApp Reaction ${emoji} sent to ${to}`);
+    return { success: true, data };
+  } catch (err) {
+    console.error('❌ WhatsApp Reaction Exception:', err.message);
+    return { success: false, error: err.message };
+  }
+}
+
+/**
  * Send a WhatsApp interactive reply-button message (Confirm/Cancel,
  * Delivery/Pickup, etc.). Uses the same Graph API call pattern as
  * sendTextMessage. At most 3 buttons, each title <= 20 chars.
@@ -455,6 +499,7 @@ function buildOrderProgressMessage({ orderId }) {
  * @returns {Promise<Object>} Same shape as sendTextMessage
  */
 async function sendInteractiveButtons(to, body, buttons, footer) {
+  if (instagramService.isInstagramId(to)) return instagramService.sendButtons(to, body, buttons, footer);
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
 
@@ -512,6 +557,7 @@ async function sendInteractiveButtons(to, body, buttons, footer) {
 
 /** Interactive link button ("cta_url"): opens the URL in the phone's browser. Never throws. */
 async function sendCtaUrl(to, body, label, url) {
+  if (instagramService.isInstagramId(to)) return instagramService.sendLink(to, body, label, url);
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
   if (!phoneNumberId || !accessToken) return { success: false, error: 'missing_credentials' };
@@ -538,6 +584,7 @@ async function sendCtaUrl(to, body, label, url) {
  * rows: [{ id, title (<=24 chars), description (<=72 chars) }]. Never throws.
  */
 async function sendInteractiveList(to, body, buttonLabel, rows, sectionTitle = 'Options') {
+  if (instagramService.isInstagramId(to)) return instagramService.sendList(to, body, buttonLabel, rows);
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
   if (!phoneNumberId || !accessToken) {
@@ -642,7 +689,21 @@ async function sendFlowMessage({ to, flowId, flowToken, cta, body, footer = null
  * @param {string} body - Order summary (buildRestaurantConfirmBody)
  * @returns {Promise<Object>}
  */
-async function sendConfirmCancelPrompt(to, body) {
+async function sendConfirmCancelPrompt(to, body, offers = null) {
+  // Both pickup and delivery offered: ONE message does confirm + choice
+  // (saves a whole customer message per order). Otherwise plain Confirm/Cancel.
+  if (offers && offers.offers_delivery && offers.offers_pickup) {
+    return sendInteractiveButtons(
+      to,
+      body,
+      [
+        { id: 'confirm_pickup', title: 'Confirm Pickup' },
+        { id: 'confirm_delivery', title: 'Confirm Delivery' },
+        { id: 'cancel', title: 'Cancel' }
+      ],
+      'Tap how you want to receive it, or Cancel.'
+    );
+  }
   return sendInteractiveButtons(
     to,
     body,
@@ -973,6 +1034,7 @@ module.exports = {
   sendCtaUrl,
   sendFlowMessage,
   sendConfirmCancelPrompt,
+  sendReaction,
   sendFulfillmentPrompt,
   sendLocationRequest,
   sendResolvePrompt,

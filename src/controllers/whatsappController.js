@@ -80,11 +80,21 @@ router.post('/', async (req, res) => {
           if (status.errors.some(e => Number(e.code) === 131047)) {
             console.error(`🚨 UNDELIVERED (24h window): ${status.recipient_id} has not messaged this number in 24h, so a free-form message was dropped. Kitchen/alert numbers need an approved template (KITCHEN_TICKET_TEMPLATE) or must message the bot daily.`);
           }
+          // A free-form kitchen ticket that fell outside the 24h window: re-send it as a template.
+          let ticketRetried = false;
+          try {
+            if (status.errors.some(e => Number(e.code) === 131047)) {
+              const rt = await restaurantService.retryTicketAsTemplate({ messageId: status.id });
+              ticketRetried = !!(rt && rt.retried && rt.ok);
+            }
+          } catch (retryError) {
+            console.error(`❌ ticket retry failed: ${retryError.message}`);
+          }
           // Tell the operator when it was the RESTAURANT's phone that missed a message.
           try {
             const bp = value?.metadata?.display_phone_number;
             const failedClient = bp ? await db.getClientByPhone(bp) : null;
-            if (failedClient && failedClient.business_category === 'restaurant') {
+            if (!ticketRetried && failedClient && failedClient.business_category === 'restaurant') {
               await restaurantService.alertDeliveryFailure({ client: failedClient, recipient: status.recipient_id, errors: status.errors });
             }
           } catch (alertError) {
@@ -98,16 +108,15 @@ router.post('/', async (req, res) => {
       return res.status(200).json({ success: true, status: 'ignored_no_message' });
     }
 
-    // DEDUP: drop any message whose id we have already seen (Meta redelivery,
-    // retries, or a duplicate request). Inserted right after the status-only
-    // fast path so duplicate event-loop trips never reach the pipelines below.
+    // DEDUP: one atomic insert (PRIMARY KEY on message_id) both checks and
+    // claims the message — a single DB round trip instead of select + insert.
     if (message.id) {
-      if (await db.hasProcessedMessage(message.id)) {
+      if (!(await db.claimMessage(message.id))) {
         console.log(`♻️ Dedup: message ${message.id} already processed — skipping.`);
         return res.status(200).json({ success: true, status: 'duplicate_message_skipped' });
       }
-      // Mark once real processing begins, before any branching below.
-      await db.markMessageProcessed(message.id);
+      // Do not call markReadAndTyping here: whatsappService does not export it.
+      // The optional read/typing indicator must never block message processing.
     }
 
     const from = message.from;
@@ -157,13 +166,21 @@ router.post('/', async (req, res) => {
     // Shared Relay number: JOIN codes, restaurant links and owner/customer routing.
     const hubNumber = String(process.env.RELAY_HUB_NUMBER || '').replace(/\D/g, '');
     let client;
+    let prefetchedConversation = null;
     if (hubNumber && String(businessPhone || '').replace(/\D/g, '') === hubNumber) {
       const hub = await onboardingService.routeHubMessage({ from, text: textBody });
       if (hub.handled) return res.status(200).json({ success: true, status: hub.status });
       client = hub.client;
       if (hub.text) textBody = hub.text;
     } else {
-      client = businessPhone ? await db.getClientByPhone(businessPhone) : null;
+      // Tenant lookup and conversation state are independent reads — run them
+      // together instead of back to back.
+      const [resolvedClient, prefetched] = await Promise.all([
+        businessPhone ? db.getClientByPhone(businessPhone) : null,
+        from ? db.getConversationState(from) : null
+      ]);
+      client = resolvedClient;
+      prefetchedConversation = prefetched;
     }
     const businessCategory = client ? client.business_category : undefined;
     console.log(`🏢 Business category: ${businessCategory || 'n/a (generic fallback)'} (business number: ${businessPhone || 'unspecified'}, resolved client: ${client?.business_name || 'none'})`);
@@ -175,7 +192,7 @@ router.post('/', async (req, res) => {
     // queue-aware ETA). It handles text, interactive button_reply, and location
     // messages and NEVER touches the B2B pipeline below.
     if (businessCategory === 'restaurant') {
-      const conversation = await db.getConversationState(from);
+      const conversation = prefetchedConversation || await db.getConversationState(from);
       const rResult = await restaurantService.handleRestaurantMessage({
         from,
         client,
@@ -184,7 +201,8 @@ router.post('/', async (req, res) => {
         text: textBody,
         buttonReply,
         location,
-        profileName
+        profileName,
+        messageId: message.id
       });
       console.log(`🍽️ Restaurant flow [${rResult.status}] from ${from}.`);
       return res.status(200).json({
@@ -295,7 +313,7 @@ router.post('/', async (req, res) => {
     // DISAMBIGUATION RULE 2 (CUSTOMER confirm/cancel): if we're waiting on
     // confirmation for a previously held order, the incoming text is Y/N
     // feedback from the customer, not a new order.
-    const conversation = await db.getConversationState(from);
+    const conversation = prefetchedConversation || await db.getConversationState(from);
 
     // If the pending order has been sitting in awaiting_confirmation longer
     // than the timeout window, it's stale — clear it and parse this message as

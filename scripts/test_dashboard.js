@@ -25,7 +25,7 @@ const req = (m, p, { cookie, post, hdr } = {}) => new Request(B + p, { method: m
   const link = await flows.signFlowToken({ clientId: 'cli-002', phone: c2.operations_contact_phone }, 60000);
   r = await dash.handle(req('GET', '/d/' + link));
   const set = r.headers.get('set-cookie') || '';
-  ok(r.status === 302 && /HttpOnly/.test(set) && /SameSite=Strict/.test(set) && r.headers.get('location') === '/d', 'good link -> session cookie (HttpOnly, Strict) + redirect');
+  ok(r.status === 302 && /HttpOnly/.test(set) && /SameSite=Lax/.test(set) && r.headers.get('location') === '/d', 'good link -> session cookie (HttpOnly, Lax) + redirect');
   const ck = set.split(';')[0];
   ok((await dash.handle(req('GET', '/d', { cookie: ck }))).status === 200, 'page loads with session');
   ok((await dash.handle(req('GET', '/d'))).status === 401, 'page without session -> 401');

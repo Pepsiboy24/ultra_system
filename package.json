@@ -8,7 +8,7 @@
     "dev": "nodemon src/app.js",
     "seed": "node scripts/seed.js",
     "seed:placeholder": "node scripts/seed_placeholder.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test"
   },
   "keywords": [],
   "author": "",

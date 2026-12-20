@@ -7,6 +7,7 @@ require('dotenv').config();
 const express = require('express');
 const orderRoutes = require('./controllers/orderController');
 const whatsappRoutes = require('./controllers/whatsappController');
+const instagramRoutes = require('./controllers/instagramController');
 const invoiceRoutes = require('./controllers/invoiceController');
 const paymentWebhookRoutes = require('./controllers/paymentWebhookController');
 const landingRoutes = require('./controllers/landingController');
@@ -65,6 +66,7 @@ app.use('/api/process-order', requireDashboardKey);
 // Mounting the B2B Pipeline Route
 app.use('/api', orderRoutes);
 app.use('/api/webhook', whatsappRoutes);
+app.use('/api/instagram', instagramRoutes);
 app.use('/api/invoices', invoiceRoutes);
 app.use('/api/payments', paymentWebhookRoutes);
 app.use('/api/leads', leadRoutes);

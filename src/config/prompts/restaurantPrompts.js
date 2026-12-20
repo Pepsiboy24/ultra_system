@@ -21,7 +21,7 @@ const CATEGORY = 'restaurant';
  * @returns {string}
  */
 function buildPrompt(message) {
-  return `You are an order processing assistant for a restaurant. Your task is to parse an incoming natural language WhatsApp food order and convert it into a structured restaurant order JSON.
+  return `You are an order processing assistant for a restaurant. Your task is to parse an incoming natural-language food order message and convert it into a structured restaurant order JSON.
 
 Extract:
 1. Each ordered item's name and quantity.
@@ -80,7 +80,7 @@ Return JSON matching this exact structure, and nothing else:
  * }
  *
  * @param {Array<Object>} menuItems - Client menu products ({ id, name, category, price, is_available })
- * @param {string} message - The customer's incoming WhatsApp order text
+ * @param {string} message - The customer's incoming order message
  * @returns {string}
  */
 function buildMenuPrompt(menuItems, message) {
@@ -88,7 +88,7 @@ function buildMenuPrompt(menuItems, message) {
     ? menuItems.map(m => ({ id: m.id, name: m.name, category: m.category || null, price: m.price, is_available: m.is_available !== false }))
     : [];
 
-  return `You are an order assistant for a restaurant that only KNOWS the exact menu below. Your job is to parse an incoming WhatsApp food order, classifying every distinct item you find into EXACTLY ONE of three outcomes: "matched", "ambiguous", or "no_match".
+  return `You are an order assistant for a restaurant that only KNOWS the exact menu below. Your job is to parse an incoming customer order message, classifying every distinct item you find into EXACTLY ONE of three outcomes: "matched", "ambiguous", or "no_match".
 
 Restaurant menu (structured context — only these items exist):
 ${JSON.stringify(menuContext, null, 2)}
@@ -133,7 +133,7 @@ Return JSON matching this exact structure, and nothing else:
  *
  * @param {Object} context - { business_name, accepting_orders, offers_delivery,
  *   offers_pickup, menu:[{name,category,price}], recent_order|null }
- * @param {string} message - Customer's WhatsApp text
+ * @param {string} message - Customer's customer message
  * @returns {string}
  */
 function buildQAPrompt(context, message) {
@@ -155,7 +155,7 @@ function buildQAPrompt(context, message) {
       hist.map(t => `Customer: ${JSON.stringify(String(t.q))}\nYou: ${JSON.stringify(String(t.a))}`).join('\n') + '\n\n'
     : '';
 
-  return `You are a helpful assistant for "${context.business_name}", a restaurant that takes orders over WhatsApp. The customer just sent a message that did NOT look like a food order. Decide whether you can confidently answer it using ONLY the facts below — never guess or invent anything not listed here.
+  return `You are a helpful assistant for "${context.business_name}", a restaurant that takes orders through chat. The customer just sent a message that did NOT look like a food order. Decide whether you can confidently answer it using ONLY the facts below — never guess or invent anything not listed here.
 
 Known facts (this is ALL you know — nothing else):
 - Accepting orders right now: ${context.accepting_orders ? 'yes' : 'no'}
@@ -174,7 +174,7 @@ Rules:
 - If the message is ONLY friendly small talk or a greeting (e.g. "how are you", "how's your day going", "hi"), set "is_question" to true and reply with ONE short, warm sentence that states no facts about the restaurant, then gently invite them to carry on with their order.
 - You CANNOT change, add to, remove from, or cancel an order that has already been placed — never say or imply that you can. If the customer asks to modify a placed order, set "is_question" to false.
 - The "Current estimate" for a recent order is KITCHEN PREPARATION time only. Never present it as delivery or travel time. If asked how long delivery or travel will take, set "is_question" to false.
-- When true, "answer" must be a short, friendly WhatsApp-appropriate reply (1-3 sentences), built only from the facts above — never invent a time, price, or detail not shown.
+- When true, "answer" must be a short, friendly chat-appropriate reply (1-3 sentences), built only from the facts above — never invent a time, price, or detail not shown.
 
 Return JSON matching this exact structure, and nothing else:
 {

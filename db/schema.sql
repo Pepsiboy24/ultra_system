@@ -188,12 +188,16 @@ CREATE TABLE leads (
 );
 
 -- 8. Create Processed Messages Table
--- Webhook dedup: message_id is the WhatsApp message id from the Meta payload;
--- a redelivered webhook (Meta retries) is dropped before reprocessing.
+-- Webhook dedup and retry state for WhatsApp and Instagram Meta message ids.
 CREATE TABLE processed_messages (
     message_id TEXT PRIMARY KEY,
-    processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    processed_at TIMESTAMPTZ DEFAULT now(),
+    status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('processing', 'completed', 'failed')),
+    processing_started_at TIMESTAMPTZ,
+    last_error TEXT
 );
+CREATE INDEX idx_processed_messages_status_started
+    ON processed_messages (status, processing_started_at);
 
 -- Saved customer names for the restaurant flow (one per restaurant + phone).
 CREATE TABLE customers (

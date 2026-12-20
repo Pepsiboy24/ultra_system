@@ -36,12 +36,19 @@ if (typeof __dirname === 'undefined') {
 }
 
 const { default: app } = await import('./app.js');
-const { default: reminderService } = await import('./services/reminderService.js');
-const { default: supplierResponseTimeout } = await import('./services/supplierResponseTimeout.js');
-const { default: dailySummaryService } = await import('./services/dailySummaryService.js');
-const { default: menuResetService } = await import('./services/menuResetService.js');
-const { default: flowsEndpoint } = await import('./services/flowsEndpoint.js');
-const { default: webDashboard } = await import('./services/webDashboard.js');
+// Cron jobs and the owner dashboard / Flows endpoint are NOT needed to answer a
+// WhatsApp message, so they are imported on demand. This keeps them out of the
+// cold-start path of the webhook (they load once, the first time they are used).
+const lazy = (loader) => {
+  let p;
+  return () => (p ||= loader().then(m => m.default));
+};
+const getReminderService = lazy(() => import('./services/reminderService.js'));
+const getSupplierResponseTimeout = lazy(() => import('./services/supplierResponseTimeout.js'));
+const getDailySummaryService = lazy(() => import('./services/dailySummaryService.js'));
+const getMenuResetService = lazy(() => import('./services/menuResetService.js'));
+const getFlowsEndpoint = lazy(() => import('./services/flowsEndpoint.js'));
+const getWebDashboard = lazy(() => import('./services/webDashboard.js'));
 
 const PORT = Number(process.env.PORT) || 3000;
 app.listen(PORT);
@@ -52,6 +59,10 @@ app.listen(PORT);
  */
 async function runScheduled(controller) {
   const triggerTime = controller.scheduledTime ? new Date(controller.scheduledTime) : new Date();
+
+  const [reminderService, supplierResponseTimeout, dailySummaryService, menuResetService] = await Promise.all([
+    getReminderService(), getSupplierResponseTimeout(), getDailySummaryService(), getMenuResetService()
+  ]);
 
   switch (controller.cron) {
     case reminderService.CRON_SCHEDULE:
@@ -121,7 +132,7 @@ export default {
     const { pathname } = new URL(request.url);
     // Owner web dashboard (opened from the WhatsApp link button).
     if (pathname === '/d' || pathname.startsWith('/d/') || pathname.startsWith('/api/dash/')) {
-      const dashResponse = await webDashboard.handle(request);
+      const dashResponse = await (await getWebDashboard()).handle(request);
       if (dashResponse) return dashResponse;
     }
     // WhatsApp Flows data endpoint (owner dashboard). Handled here, before
@@ -129,7 +140,7 @@ export default {
     if (pathname.replace(/\/+$/, '') === '/api/flows/endpoint') {
       if (request.method === 'GET') return new Response('Flows endpoint is up.', { status: 200 });
       if (request.method === 'POST') {
-        const result = await flowsEndpoint.handleFlowRequest({
+        const result = await (await getFlowsEndpoint()).handleFlowRequest({
           rawBody: await request.text(),
           signatureHeader: request.headers.get('x-hub-signature-256')
         });
